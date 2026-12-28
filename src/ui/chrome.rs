@@ -52,6 +52,7 @@ impl IncusManager {
                             .hover(|s| s.text_color(theme::text()))
                             .child(format!("{} ▾", self.current_remote))
                             .on_click(cx.listener(|state, _, _, cx| {
+                                state.release_input();
                                 state.overlay = match state.overlay {
                                     Overlay::RemoteSwitcher => Overlay::None,
                                     _ => Overlay::RemoteSwitcher,
@@ -80,7 +81,14 @@ impl IncusManager {
                     .id("filter")
                     .track_focus(&self.filter_focus)
                     .key_context("Filter")
-                    .on_key_down(cx.listener(|state, event: &gpui::KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|state, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" && state.dismiss_overlay(window) {
+                            cx.notify();
+                            return;
+                        }
+                        if !matches!(state.overlay, Overlay::None) || state.handle_shortcut(&event.keystroke, window, cx) {
+                            return;
+                        }
                         state.handle_filter_key(&event.keystroke, cx);
                     }))
                     .mx_2()
@@ -161,7 +169,7 @@ impl IncusManager {
                                 el.children(vms.iter().map(|vm| {
                                     let is_active = self.active.as_ref() == Some(&vm.id);
                                     let is_open = self.is_open(&vm.id);
-                                    let pending = self.connecting.contains(&vm.id);
+                                    let pending = self.connecting.iter().any(|p|p.id==vm.id);
                                     let running = vm.running();
                                     let id_open = vm.id.clone();
                                     let id_start = vm.id.clone();
@@ -218,7 +226,7 @@ impl IncusManager {
                                                     .child("●"),
                                             )
                                         })
-                                        .when(vm.startable(), |el| {
+                                        .when(vm.startable() && !self.changing.contains(&vm.id), |el| {
                                             // Starting a VM is an explicit act,
                                             // so it gets its own control rather
                                             // than happening on row click.
@@ -250,6 +258,7 @@ impl IncusManager {
                                         .on_mouse_down(
                                             GpuiMouseButton::Right,
                                             cx.listener(move |state, event: &gpui::MouseDownEvent, _, cx| {
+                                                state.release_input();
                                                 state.overlay = Overlay::ContextMenu {
                                                     id: id_menu.clone(),
                                                     at: event.position,
@@ -267,7 +276,8 @@ impl IncusManager {
     /// The titlebar strip: window chrome, sidebar toggle, and the tabs —
     /// grouped by project the way Chrome groups tabs, since a project is
     /// exactly the "these belong together" boundary here.
-    pub(crate) fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let reveal = std::mem::take(&mut self.reveal_tab);
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
         let mut current: Option<SharedString> = None;
 
@@ -321,6 +331,9 @@ impl IncusManager {
                 continue;
             }
 
+            if reveal && is_active && self.wanted.is_none() {
+                self.tab_scroll.scroll_to_item(rows.len());
+            }
             let id_focus = tab.id.clone();
             let id_close = tab.id.clone();
             // Hold Cmd and every tab shows the number that selects it.
@@ -407,7 +420,12 @@ impl IncusManager {
         }
 
         // Pending tabs, so clicking a VM shows something immediately.
-        for id in &self.connecting {
+        for pending in &self.connecting {
+            let serial = pending.serial;
+            if reveal && self.wanted == Some(serial) {
+                self.tab_scroll.scroll_to_item(rows.len());
+            }
+            let id = &pending.id;
             rows.push(
                 div()
                     .flex()
@@ -424,6 +442,19 @@ impl IncusManager {
                             .child(id.name.clone()),
                     )
                     .child(div().text_xs().text_color(theme::faint()).child("连接中…"))
+                    .child(
+                        div()
+                            .id(element_id(id, "cancel"))
+                            .text_xs()
+                            .text_color(theme::accent())
+                            .cursor_pointer()
+                            .child("取消")
+                            .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |state, _, _, cx| {
+                                state.cancel_pending(serial);
+                                cx.notify();
+                            })),
+                    )
                     .into_any_element(),
             );
         }
@@ -497,7 +528,18 @@ impl IncusManager {
                             })),
                     ),
             )
-            .children(rows)
+            .child(
+                div()
+                    .id("tab-scroll")
+                    .track_scroll(&self.tab_scroll)
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .children(rows),
+            )
     }
 
     pub(crate) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -543,7 +585,7 @@ impl IncusManager {
                         div()
                             .text_xs()
                             .text_color(match message.severity {
-                                Severity::Error => theme::danger(),
+                                Severity::Error | Severity::ListError => theme::danger(),
                                 Severity::Notice => theme::accent(),
                             })
                             .child(message.text.clone())

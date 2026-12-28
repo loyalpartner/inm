@@ -18,7 +18,7 @@
 //! * Decoded frames leave that thread as owned pixel buffers; input events
 //!   enter it through a plain channel polled from the loop.
 
-use crate::scancode::button_mask;
+use crate::{incus::VmId, incus_remote::Remote, scancode::button_mask};
 use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
 use gpui::RenderImage;
@@ -38,7 +38,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Runtime;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::Message;
 
 /// SPICE_MOUSE_MODE_* (spice-protocol enums.h).
@@ -168,10 +168,29 @@ pub struct ConsoleHandle {
     budget: FrameBudget,
     /// Live pointer mode, so the UI can tell absolute from relative.
     mouse_mode: Arc<AtomicI32>,
-    _proxy: ConsoleProxy,
+    _proxy: Option<ConsoleProxy>,
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 impl ConsoleHandle {
+    #[cfg(test)]
+    pub fn recording() -> (Self, std_mpsc::Receiver<InputEvent>) {
+        let (input, rx) = std_mpsc::channel();
+        (
+            Self {
+                input,
+                budget: FrameBudget::new(),
+                mouse_mode: Arc::new(AtomicI32::new(MOUSE_MODE_CLIENT)),
+                _proxy: None,
+                failure: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap().clone()
+    }
     pub fn send_input(&self, event: InputEvent) {
         let _ = self.input.send(event);
     }
@@ -223,10 +242,6 @@ impl Drop for SocketFile {
 struct ConsoleProxy {
     data_task: JoinHandle<()>,
     control_task: JoinHandle<()>,
-    /// One per SPICE channel (main/display/inputs/cursor/...), spawned by the
-    /// accept loop as the guest dials in. They are not reachable from
-    /// `data_task`, so they need collecting here to be abortable at all.
-    pumps: Arc<Mutex<Vec<AbortHandle>>>,
     /// Dropped last, after the tasks that use it are aborted.
     _socket: SocketFile,
 }
@@ -235,9 +250,6 @@ impl Drop for ConsoleProxy {
     fn drop(&mut self) {
         self.data_task.abort();
         self.control_task.abort();
-        for pump in self.pumps.lock().unwrap().drain(..) {
-            pump.abort();
-        }
     }
 }
 
@@ -322,24 +334,23 @@ async fn pump_console_data(
 /// a fresh local Unix socket, so the rest of this module can keep using
 /// spice-client-glib's path-based `Session::set_unix_path` unchanged.
 async fn spawn_incus_console(
-    vm: &str,
-    project: &str,
+    remote: Arc<Remote>,
+    id: &VmId,
     force: bool,
+    failure: Arc<Mutex<Option<String>>>,
 ) -> Result<(ConsoleProxy, PathBuf), StartError> {
     const ALREADY_CONNECTED: &str =
         "This console is already connected. Force is required to take it over.";
 
-    let id = crate::incus::VmId {
-        name: vm.to_string().into(),
-        project: project.to_string().into(),
-    };
-    let op = crate::incus::open_console(&id, force).await.map_err(|e| {
-        if e == ALREADY_CONNECTED {
-            StartError::AlreadyConnected
-        } else {
-            StartError::Message(e)
-        }
-    })?;
+    let op = crate::incus::open_console(&remote, id, force)
+        .await
+        .map_err(|e| {
+            if e == ALREADY_CONNECTED {
+                StartError::AlreadyConnected
+            } else {
+                StartError::Message(e)
+            }
+        })?;
 
     // Bind before anything is spawned, so a failure here (a full or read-only
     // TMPDIR, a path over `sun_path`'s 104-byte limit) cannot strand a
@@ -355,7 +366,7 @@ async fn spawn_incus_console(
     // this console attached; there is nothing to send for a VGA console (that
     // is only used for text-console resize events), so just drain it and let
     // it fall over silently if the daemon closes it.
-    let control_ws = crate::incus::operation_websocket(&op.id, &op.control_secret)
+    let control_ws = crate::incus::operation_websocket(&remote, &op.id, &op.control_secret)
         .await
         .map_err(StartError::Message)?;
     let control_task = runtime().spawn(async move {
@@ -371,26 +382,27 @@ async fn spawn_incus_console(
     // once per connection.
     let operation_id = op.id.clone();
     let data_secret = op.data_secret.clone();
-    let pumps: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
-    let pumps_for_task = pumps.clone();
     let data_task = runtime().spawn(async move {
+        // Dropping the accept loop also cancels every per-channel pump.
+        let mut pumps = JoinSet::new();
         loop {
             let Ok((conn, _)) = listener.accept().await else {
                 break;
             };
             let operation_id = operation_id.clone();
             let data_secret = data_secret.clone();
-            let pump = tokio::spawn(async move {
-                if let Ok(ws) = crate::incus::operation_websocket(&operation_id, &data_secret).await
+            let remote = remote.clone();
+            let failure = failure.clone();
+            while pumps.try_join_next().is_some() {}
+            pumps.spawn(async move {
+                match crate::incus::operation_websocket(&remote, &operation_id, &data_secret).await
                 {
-                    pump_console_data(conn, ws).await;
+                    Ok(ws) => pump_console_data(conn, ws).await,
+                    Err(msg) => {
+                        *failure.lock().unwrap() = Some(format!("SPICE 数据通道连接失败：{msg}"))
+                    }
                 }
             });
-            let mut pumps = pumps_for_task.lock().unwrap();
-            // A channel that has already closed needs no aborting; dropping
-            // those keeps this from growing for the life of the session.
-            pumps.retain(|p| !p.is_finished());
-            pumps.push(pump.abort_handle());
         }
     });
 
@@ -398,7 +410,6 @@ async fn spawn_incus_console(
         ConsoleProxy {
             data_task,
             control_task,
-            pumps,
             _socket: socket_file,
         },
         socket_path,
@@ -467,6 +478,7 @@ struct SessionRequest {
     mouse_mode: Arc<AtomicI32>,
     frames: mpsc::UnboundedSender<Arc<RenderImage>>,
     inputs: std_mpsc::Receiver<InputEvent>,
+    failure: Arc<Mutex<Option<String>>>,
     ready: std_mpsc::Sender<Result<(), String>>,
 }
 
@@ -560,6 +572,9 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
         let alive = alive.clone();
         let frames = req.frames;
         let budget = req.budget;
+        let mut first_frame = true;
+        let mut since = std::time::Instant::now();
+        let failure = req.failure;
         glib::source::timeout_add_local(frame_interval(), move || {
             if !alive.get() {
                 return glib::ControlFlow::Break;
@@ -575,11 +590,21 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
             // 60fps on Metal, less on a slow Vulkan path — with no magic
             // number to tune.
             if !budget.may_produce() {
+                since = std::time::Instant::now();
                 return glib::ControlFlow::Continue;
+            }
+            if first_frame && since.elapsed() >= Duration::from_secs(30) {
+                failure
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| "等待控制台首帧超时，请重新连接".into());
+                alive.set(false);
+                return glib::ControlFlow::Break;
             }
             if dirty.replace(false) {
                 match display_channel.borrow().as_ref().and_then(primary_to_image) {
                     Some(image) => {
+                        first_frame = false;
                         budget.took_frame();
                         if frames.unbounded_send(image).is_err() {
                             alive.set(false);
@@ -718,11 +743,12 @@ fn session_requests() -> &'static std_mpsc::Sender<SessionRequest> {
 }
 
 pub async fn start_console(
-    vm: String,
-    project: String,
+    remote: Arc<Remote>,
+    id: VmId,
     force: bool,
 ) -> Result<(ConsoleHandle, mpsc::UnboundedReceiver<Arc<RenderImage>>), StartError> {
-    let (proxy, socket) = spawn_incus_console(&vm, &project, force).await?;
+    let failure = Arc::default();
+    let (proxy, socket) = spawn_incus_console(remote, &id, force, Arc::clone(&failure)).await?;
 
     let (frame_tx, frame_rx) = mpsc::unbounded();
     let (input_tx, input_rx) = std_mpsc::channel();
@@ -737,6 +763,7 @@ pub async fn start_console(
             mouse_mode: mouse_mode.clone(),
             frames: frame_tx,
             inputs: input_rx,
+            failure: failure.clone(),
             ready: ready_tx,
         })
         .map_err(|_| StartError::Message("SPICE 线程已退出".into()))?;
@@ -758,7 +785,8 @@ pub async fn start_console(
             input: input_tx,
             budget,
             mouse_mode,
-            _proxy: proxy,
+            failure,
+            _proxy: Some(proxy),
         },
         frame_rx,
     ))

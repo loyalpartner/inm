@@ -25,3 +25,9 @@ tokio-tungstenite = "0.26"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8"
+# Avoid requiring Xcode's optional Metal compiler for a local build.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
+tokio = { version = "1.53.1", features = ["test-util"] }

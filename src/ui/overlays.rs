@@ -3,8 +3,8 @@
 
 use gpui::Context;
 use gpui::{
-    InteractiveElement, IntoElement, MouseButton as GpuiMouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use super::{element_id, status_dot};
@@ -26,6 +26,7 @@ impl IncusManager {
         };
         let (id, position, power_menu_open) = (id.clone(), *position, *power_menu_open);
         let vm = self.vms.iter().find(|v| v.id == id)?.clone();
+        let busy = self.changing.contains(&id);
         let running = vm.running();
 
         // `closes_power_menu` is set for every top-level item except "电源"
@@ -199,7 +200,7 @@ impl IncusManager {
                                         "重命名".into()
                                     },
                                     "rename",
-                                    !running,
+                                    vm.state == crate::incus::Status::Stopped && !busy,
                                     true,
                                     Box::new(move |state, window, cx| {
                                         state.begin_rename(id_rename.clone(), window, cx);
@@ -237,7 +238,7 @@ impl IncusManager {
                                             "启动".into()
                                         },
                                         "power-start",
-                                        !running,
+                                        vm.startable() && !busy,
                                         false,
                                         Box::new(move |state, window, cx| {
                                             state.overlay = Overlay::None;
@@ -252,7 +253,7 @@ impl IncusManager {
                                     .child(item(
                                         "停止".into(),
                                         "power-stop",
-                                        running,
+                                        running && !busy,
                                         false,
                                         Box::new(move |state, window, cx| {
                                             state.overlay = Overlay::None;
@@ -267,7 +268,7 @@ impl IncusManager {
                                     .child(item(
                                         "重启".into(),
                                         "power-restart",
-                                        running,
+                                        running && !busy,
                                         false,
                                         Box::new(move |state, window, cx| {
                                             state.overlay = Overlay::None;
@@ -505,14 +506,14 @@ impl IncusManager {
             .flex_col()
             .items_center()
             .pt_20()
-            // Click-away closes.
-            .on_mouse_down(
-                GpuiMouseButton::Left,
-                cx.listener(|state, _, window, cx| state.close_palette(window, cx)),
-            )
+            .occlude()
             .child(
                 div()
                     .id("palette")
+                    .on_mouse_down_out(cx.listener(|state, _, window, cx| {
+                        state.dismiss_overlay(window);
+                        cx.notify();
+                    }))
                     .track_focus(&self.palette_focus)
                     .key_context("Palette")
                     .on_key_down(
@@ -563,6 +564,7 @@ impl IncusManager {
 
                         div()
                             .id(element_id(&vm.id, "pal"))
+                            .debug_selector(|| format!("choice-{}", vm.id.name))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -606,17 +608,17 @@ impl IncusManager {
             .top_0()
             .left_0()
             .size_full()
-            // Click-away closes.
-            .on_mouse_down(
-                GpuiMouseButton::Left,
-                cx.listener(|state, _, _, cx| {
-                    state.overlay = Overlay::None;
-                    cx.notify();
-                }),
-            )
+            .occlude()
             .child(
                 div()
+                    .on_mouse_down_out(cx.listener(|state, _, window, cx| {
+                        state.dismiss_overlay(window);
+                        cx.notify();
+                    }))
                     .absolute()
+                    .id("remote-list")
+                    .max_h(gpui::relative(0.8))
+                    .overflow_y_scroll()
                     .top(px(40.0))
                     .left(px(12.0))
                     .w(px(180.0))
@@ -628,12 +630,31 @@ impl IncusManager {
                     .border_1()
                     .border_color(theme::border())
                     .shadow_lg()
-                    .overflow_hidden()
-                    .children(self.remotes.iter().cloned().map(|name| {
+                    .child(
+                        div()
+                            .id("manage-remotes")
+                            .debug_selector(|| "manage-remotes".into())
+                            .px_3()
+                            .py_2()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .cursor_pointer()
+                            .text_color(theme::accent())
+                            .hover(|s| s.bg(theme::hover()))
+                            .child("管理远端…")
+                            .on_click(
+                                cx.listener(|state, _, window, cx| state.open_remotes(window, cx)),
+                            ),
+                    )
+                    .children(self.remotes.iter().map(|entry| {
+                        let name = SharedString::from(entry.name.clone());
                         let is_current = name == self.current_remote;
                         let name_for_click = name.clone();
                         div()
                             .id(SharedString::from(format!("remote-{name}")))
+                            .debug_selector(|| format!("remote-{name}"))
+                            .flex_shrink_0()
+                            .truncate()
                             .px_3()
                             .py_1p5()
                             .text_sm()

@@ -7,7 +7,7 @@
 //! function here must run on a tokio runtime — `spice_session::runtime()` is
 //! the one the app already keeps around for exactly this.
 
-use crate::incus_remote::{self, Connection};
+use crate::incus_remote::{self, Connection, Remote};
 use gpui::SharedString;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::Request;
@@ -98,9 +98,27 @@ fn encode(value: &str) -> std::borrow::Cow<'_, str> {
 /// One round trip over the daemon. Each call opens a fresh connection —
 /// these are low-frequency (list/start/console), so a connection pool would
 /// be complexity without payoff.
-async fn request(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
-    let remote = incus_remote::current()?;
-    let conn = incus_remote::connect(&remote).await?;
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn request(
+    remote: &Remote,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    tokio::time::timeout(REQUEST_TIMEOUT, request_inner(remote, method, path, body))
+        .await
+        .map_err(|_| format!("Incus {method} 请求超时，请检查连接和操作状态"))?
+}
+
+async fn request_inner(
+    remote: &Remote,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let conn = incus_remote::connect(remote).await?;
     let io = TokioIo::new(conn);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -133,6 +151,7 @@ async fn request(method: &str, path: &str, body: Option<Value>) -> Result<Value,
     };
 
     let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status();
     let bytes = resp
         .into_body()
         .collect()
@@ -144,6 +163,9 @@ async fn request(method: &str, path: &str, body: Option<Value>) -> Result<Value,
     let error = envelope["error"].as_str().unwrap_or_default();
     if !error.is_empty() {
         return Err(error.to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("Incus HTTP {status}"));
     }
     Ok(envelope)
 }
@@ -171,9 +193,11 @@ const OP_SUCCESS: u64 = 200;
 /// that ignores ACPI — Incus waits `boot.host_shutdown_timeout` (30s by
 /// default) before force-stopping, so that case reliably outlived a single
 /// round while actually succeeding.
-async fn wait_operation(id: &str) -> Result<(), String> {
+async fn wait_operation(remote: &Remote, id: &str) -> Result<(), String> {
+    let id = encode(id);
     for _ in 0..WAIT_TOTAL_ROUNDS {
         let envelope = request(
+            remote,
             "GET",
             &format!("/1.0/operations/{id}/wait?timeout={WAIT_ROUND_SECS}"),
             None,
@@ -205,8 +229,14 @@ async fn wait_operation(id: &str) -> Result<(), String> {
 }
 
 /// Every virtual machine across every project, sorted by project then name.
-pub async fn list_vms() -> Result<Vec<Vm>, String> {
-    let envelope = request("GET", "/1.0/instances?recursion=1&all-projects=true", None).await?;
+pub async fn list_vms(remote: &Remote) -> Result<Vec<Vm>, String> {
+    let envelope = request(
+        remote,
+        "GET",
+        "/1.0/instances?recursion=1&all-projects=true",
+        None,
+    )
+    .await?;
     let raws: Vec<InstanceRaw> =
         serde_json::from_value(envelope["metadata"].clone()).map_err(|e| e.to_string())?;
 
@@ -253,9 +283,10 @@ pub struct VmDetails {
     pub addresses: Vec<(String, String)>,
 }
 
-pub async fn details(id: &VmId) -> Result<VmDetails, String> {
+pub async fn details(remote: &Remote, id: &VmId) -> Result<VmDetails, String> {
     let (name, project) = (encode(id.name.as_ref()), encode(id.project.as_ref()));
     let instance = request(
+        remote,
         "GET",
         &format!("/1.0/instances/{name}?project={project}"),
         None,
@@ -269,6 +300,7 @@ pub async fn details(id: &VmId) -> Result<VmDetails, String> {
     // A stopped instance has no runtime state; that is not an error here, the
     // view just shows the static half.
     let state = request(
+        remote,
         "GET",
         &format!("/1.0/instances/{name}/state?project={project}"),
         None,
@@ -303,6 +335,7 @@ pub async fn details(id: &VmId) -> Result<VmDetails, String> {
         // A standalone daemon has no /1.0/cluster/members, so a failure here
         // is expected rather than exceptional — the name alone still shows.
         request(
+            remote,
             "GET",
             &format!("/1.0/cluster/members/{}", encode(&location)),
             None,
@@ -352,41 +385,48 @@ pub async fn details(id: &VmId) -> Result<VmDetails, String> {
 
 /// Rename an instance. Incus refuses this while the instance is running, so
 /// callers should only offer it for stopped ones.
-pub async fn rename(id: &VmId, new_name: &str) -> Result<(), String> {
+pub async fn rename(remote: &Remote, id: &VmId, new_name: &str) -> Result<(), String> {
     let path = format!(
         "/1.0/instances/{}?project={}",
         encode(id.name.as_ref()),
         encode(id.project.as_ref())
     );
-    let envelope = request("POST", &path, Some(serde_json::json!({ "name": new_name }))).await?;
+    let envelope = request(
+        remote,
+        "POST",
+        &path,
+        Some(serde_json::json!({ "name": new_name })),
+    )
+    .await?;
     let op_id = envelope["metadata"]["id"]
         .as_str()
         .ok_or("响应中缺少 operation id")?;
-    wait_operation(op_id).await
+    wait_operation(remote, op_id).await
 }
 
-pub async fn start(id: &VmId) -> Result<(), String> {
-    change_state(id, "start", false).await
+pub async fn start(remote: &Remote, id: &VmId) -> Result<(), String> {
+    change_state(remote, id, "start", false).await
 }
 
 /// Ask the guest to shut down cleanly. Incus falls back to a hard stop on its
 /// own once the instance ignores this past its shutdown timeout, so there is
 /// no separate "force stop" action to expose here.
-pub async fn stop(id: &VmId) -> Result<(), String> {
-    change_state(id, "stop", false).await
+pub async fn stop(remote: &Remote, id: &VmId) -> Result<(), String> {
+    change_state(remote, id, "stop", false).await
 }
 
-pub async fn restart(id: &VmId) -> Result<(), String> {
-    change_state(id, "restart", false).await
+pub async fn restart(remote: &Remote, id: &VmId) -> Result<(), String> {
+    change_state(remote, id, "restart", false).await
 }
 
-async fn change_state(id: &VmId, action: &str, force: bool) -> Result<(), String> {
+async fn change_state(remote: &Remote, id: &VmId, action: &str, force: bool) -> Result<(), String> {
     let path = format!(
         "/1.0/instances/{}/state?project={}",
         encode(id.name.as_ref()),
         encode(id.project.as_ref())
     );
     let envelope = request(
+        remote,
         "PUT",
         &path,
         Some(serde_json::json!({ "action": action, "force": force })),
@@ -395,7 +435,7 @@ async fn change_state(id: &VmId, action: &str, force: bool) -> Result<(), String
     let op_id = envelope["metadata"]["id"]
         .as_str()
         .ok_or("响应中缺少 operation id")?;
-    wait_operation(op_id).await
+    wait_operation(remote, op_id).await
 }
 
 /// The two secrets needed to attach to a VGA console operation: the SPICE
@@ -411,14 +451,18 @@ pub struct ConsoleOperation {
 /// `client/incus_instances.go`'s `ConsoleInstanceDynamic` upstream), minus
 /// the CLI's own viewer-launch heuristics — `spice_session` connects the
 /// returned secrets to websockets directly.
-pub async fn open_console(id: &VmId, force: bool) -> Result<ConsoleOperation, String> {
+pub async fn open_console(
+    remote: &Remote,
+    id: &VmId,
+    force: bool,
+) -> Result<ConsoleOperation, String> {
     let path = format!(
         "/1.0/instances/{}/console?project={}",
         encode(id.name.as_ref()),
         encode(id.project.as_ref())
     );
     let body = serde_json::json!({ "type": "vga", "force": force });
-    let envelope = request("POST", &path, Some(body)).await?;
+    let envelope = request(remote, "POST", &path, Some(body)).await?;
 
     let op_id = envelope["metadata"]["id"]
         .as_str()
@@ -444,14 +488,18 @@ pub async fn open_console(id: &VmId, force: bool) -> Result<ConsoleOperation, St
 /// Open a websocket to one of a running operation's fd channels (data or
 /// control), over whichever transport `operation_id`'s daemon is on.
 pub async fn operation_websocket(
+    remote: &Remote,
     operation_id: &str,
     secret: &str,
 ) -> Result<tokio_tungstenite::WebSocketStream<Connection>, String> {
-    connect_ws(&format!(
-        "/1.0/operations/{}/websocket?secret={}",
-        encode(operation_id),
-        encode(secret)
-    ))
+    connect_ws(
+        remote,
+        &format!(
+            "/1.0/operations/{}/websocket?secret={}",
+            encode(operation_id),
+            encode(secret)
+        ),
+    )
     .await
 }
 
@@ -466,15 +514,26 @@ pub async fn operation_websocket(
 /// instances. Without it, anything happening outside `default` silently
 /// never reaches the sidebar. (`incus monitor` makes the same call, and its
 /// own `--all-projects` flag maps to this parameter.)
-pub async fn events_websocket() -> Result<tokio_tungstenite::WebSocketStream<Connection>, String> {
-    connect_ws("/1.0/events?type=lifecycle&all-projects=true").await
+pub async fn events_websocket(
+    remote: &Remote,
+) -> Result<tokio_tungstenite::WebSocketStream<Connection>, String> {
+    connect_ws(remote, "/1.0/events?type=lifecycle&all-projects=true").await
 }
 
 async fn connect_ws(
+    remote: &Remote,
     path_and_query: &str,
 ) -> Result<tokio_tungstenite::WebSocketStream<Connection>, String> {
-    let remote = incus_remote::current()?;
-    let conn = incus_remote::connect(&remote).await?;
+    tokio::time::timeout(UPGRADE_TIMEOUT, upgrade_ws(remote, path_and_query))
+        .await
+        .map_err(|_| "WebSocket 连接超时".to_string())?
+}
+
+async fn upgrade_ws(
+    remote: &Remote,
+    path_and_query: &str,
+) -> Result<tokio_tungstenite::WebSocketStream<Connection>, String> {
+    let conn = incus_remote::connect(remote).await?;
 
     let scheme = if remote.is_tls() { "wss" } else { "ws" };
     let url = format!("{scheme}://{}{path_and_query}", remote.authority());
@@ -537,7 +596,13 @@ pub async fn next_instance_event(
                 if awaiting_pong {
                     return None;
                 }
-                ws.send(Message::Ping(Default::default())).await.ok()?;
+                tokio::time::timeout(
+                    EVENT_IDLE_TIMEOUT,
+                    ws.send(Message::Ping(Default::default())),
+                )
+                .await
+                .ok()?
+                .ok()?;
                 awaiting_pong = true;
             }
             Ok(None) | Ok(Some(Err(_))) => return None,

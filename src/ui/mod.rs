@@ -9,6 +9,8 @@
 mod chrome;
 mod console;
 mod overlays;
+mod remotes;
+pub(crate) use remotes::RemoteManager;
 
 use gpui::{IntoElement, SharedString, Styled, div, px};
 
@@ -27,5 +29,10 @@ pub(crate) fn status_dot(state: Status) -> impl IntoElement {
 
 /// A stable gpui element id for a row/tab belonging to one instance.
 pub(crate) fn element_id(id: &VmId, prefix: &str) -> SharedString {
-    SharedString::from(format!("{prefix}-{}-{}", id.project, id.name))
+    SharedString::from(format!(
+        "{prefix}-{}:{}{}",
+        id.project.len(),
+        id.project,
+        id.name
+    ))
 }

@@ -2,19 +2,15 @@
 //! `config.yml`, and opens a connection to it — a local Unix socket, or a
 //! remote server over TLS.
 //!
-//! Exactly one remote is "current" at a time, starting from `config.yml`'s
-//! own `default-remote` and changeable at runtime via [`switch_to`] — this
-//! mirrors `incus remote switch`, just from inside the app instead of a
-//! separate CLI invocation. There is no simultaneous multi-remote view: VMs
-//! are still identified by (project, name) alone, same as before, so
-//! switching clears whatever the previous remote had open.
+//! Each operation keeps the same immutable remote, including all wait
+//! requests and SPICE channels, even if the UI changes servers.
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
@@ -37,6 +33,7 @@ impl Remote {
     pub fn authority(&self) -> String {
         match self {
             Remote::Local(_) => "unix".to_string(),
+            Remote::Tls { host, port, .. } if host.contains(':') => format!("[{host}]:{port}"),
             Remote::Tls { host, port, .. } => format!("{host}:{port}"),
         }
     }
@@ -46,75 +43,35 @@ impl Remote {
     }
 }
 
-struct RemoteCache {
-    current_name: String,
-    /// Each named remote's connection details are built once (TLS setup
-    /// involves loading and parsing certs) and kept for the rest of the
-    /// process, same tradeoff as before — just keyed by name now instead of
-    /// there only ever being one slot.
-    resolved: HashMap<String, Arc<Remote>>,
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub address: String,
+    pub default: bool,
 }
 
-fn cache() -> &'static Mutex<RemoteCache> {
-    static CACHE: OnceLock<Mutex<RemoteCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let current_name = default_remote_name().unwrap_or_else(|_| "local".to_string());
-        Mutex::new(RemoteCache {
-            current_name,
-            resolved: HashMap::new(),
-        })
-    })
-}
-
-/// The remote every call in `incus.rs` should use right now.
-pub fn current() -> Result<Arc<Remote>, String> {
-    let name = cache().lock().unwrap().current_name.clone();
-    resolve(&name)
-}
-
-pub fn current_name() -> String {
-    cache().lock().unwrap().current_name.clone()
-}
-
-/// Every remote in `config.yml` that's actually an Incus server (as opposed
-/// to a plain image server like the stock `images`/`mirror-images`
-/// entries, which have no instances to show).
-pub fn list_remotes() -> Result<Vec<String>, String> {
+pub fn list_remotes() -> Result<Vec<Entry>, String> {
     let config = load_config()?;
-    let mut names: Vec<String> = config
+    let default = config.default_remote.as_deref().unwrap_or("local");
+    let mut entries: Vec<_> = config
         .remotes
-        .iter()
-        .filter(|(_, r)| r.protocol.as_deref().unwrap_or("incus") == "incus")
-        .map(|(name, _)| name.clone())
+        .into_iter()
+        .filter(|(_, r)| r.is_server())
+        .map(|(name, r)| Entry {
+            default: name == default,
+            name,
+            address: r.addr,
+        })
         .collect();
-    names.sort();
-    Ok(names)
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
-/// Switch the current remote. Resolves eagerly (loading/parsing certs for a
-/// never-before-selected remote happens here, synchronously) so a bad
-/// switch — say, a remote whose trust was never established — surfaces
-/// immediately as an error rather than silently on the next VM-list refresh.
-pub fn switch_to(name: &str) -> Result<Arc<Remote>, String> {
-    let remote = resolve(name)?;
-    cache().lock().unwrap().current_name = name.to_string();
-    Ok(remote)
+pub fn resolve(name: &str) -> Result<Arc<Remote>, String> {
+    resolve_named(name).map(Arc::new)
 }
 
-fn resolve(name: &str) -> Result<Arc<Remote>, String> {
-    if let Some(remote) = cache().lock().unwrap().resolved.get(name) {
-        return Ok(remote.clone());
-    }
-    let remote = Arc::new(resolve_named(name)?);
-    cache()
-        .lock()
-        .unwrap()
-        .resolved
-        .insert(name.to_string(), remote.clone());
-    Ok(remote)
-}
-
-fn default_remote_name() -> Result<String, String> {
+pub fn default_remote_name() -> Result<String, String> {
     Ok(load_config()?
         .default_remote
         .unwrap_or_else(|| "local".to_string()))
@@ -123,19 +80,26 @@ fn default_remote_name() -> Result<String, String> {
 fn load_config() -> Result<RawConfig, String> {
     let config_dir = config_dir()?;
     let config_path = config_dir.join("config.yml");
-    let Ok(raw) = std::fs::read_to_string(&config_path) else {
-        // No CLI config on disk at all: behave as if only `local` exists,
-        // same as `incus` itself does when unconfigured.
-        return Ok(RawConfig {
-            default_remote: Some("local".to_string()),
-            remotes: HashMap::from([(
-                "local".to_string(),
-                RawRemote {
-                    addr: "unix://".to_string(),
-                    protocol: None,
-                },
-            )]),
-        });
+    let raw = match std::fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("无法读取 {}: {e}", config_path.display()));
+        }
+        Err(_) => {
+            // No CLI config on disk at all: behave as if only `local` exists,
+            // same as `incus` itself does when unconfigured.
+            return Ok(RawConfig {
+                default_remote: Some("local".to_string()),
+                remotes: HashMap::from([(
+                    "local".to_string(),
+                    RawRemote {
+                        addr: "unix://".to_string(),
+                        protocol: None,
+                        public: false,
+                    },
+                )]),
+            });
+        }
     };
     serde_yaml::from_str(&raw).map_err(|e| format!("无法解析 {}: {e}", config_path.display()))
 }
@@ -148,19 +112,19 @@ fn resolve_named(remote_name: &str) -> Result<Remote, String> {
         .get(remote_name)
         .ok_or_else(|| format!("配置中找不到 remote {remote_name:?}"))?;
 
-    if remote.addr.is_empty() || remote.addr.starts_with("unix://") {
+    if !remote.is_server() {
+        return Err("该远端不是 Incus 实例服务器".into());
+    }
+    if remote.addr.is_empty() || remote.addr == "unix://" {
         return Ok(Remote::Local(local_socket_path()));
     }
-
-    let Some(rest) = remote.addr.strip_prefix("https://") else {
-        return Err(format!("不支持的 remote 地址: {}", remote.addr));
-    };
-    let (host, port) = rest
-        .rsplit_once(':')
-        .ok_or_else(|| format!("remote 地址缺少端口: {}", remote.addr))?;
-    let port: u16 = port
-        .parse()
-        .map_err(|_| format!("remote 端口无效: {}", remote.addr))?;
+    if let Some(path) = remote.addr.strip_prefix("unix://") {
+        if !Path::new(path).is_absolute() {
+            return Err("本地套接字需要绝对路径".into());
+        }
+        return Ok(Remote::Local(path.into()));
+    }
+    let (host, port) = parse_address(&remote.addr)?;
 
     let client_cert = load_certs(&config_dir.join("client.crt"))?;
     let client_key = load_key(&config_dir.join("client.key"))?;
@@ -199,7 +163,7 @@ fn resolve_named(remote_name: &str) -> Result<Remote, String> {
         .map_err(|e| format!("加载客户端证书失败: {e}"))?;
 
     Ok(Remote::Tls {
-        host: host.to_string(),
+        host,
         port,
         tls_config: Arc::new(tls_config),
     })
@@ -217,12 +181,42 @@ struct RawRemote {
     addr: String,
     #[serde(default)]
     protocol: Option<String>,
+    #[serde(default)]
+    public: bool,
+}
+impl RawRemote {
+    fn is_server(&self) -> bool {
+        !self.public && self.protocol.as_deref().unwrap_or("incus") == "incus"
+    }
+}
+
+pub fn parse_address(address: &str) -> Result<(String, u16), String> {
+    let value = address
+        .strip_prefix("https://")
+        .ok_or("地址格式应为 https://主机:端口")?;
+    let value = value.strip_suffix('/').unwrap_or(value);
+    if value.contains('@') {
+        return Err("地址不能包含凭据".into());
+    }
+    let authority = value
+        .parse::<hyper::http::uri::Authority>()
+        .map_err(|_| "无效的服务器地址")?;
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    ServerName::try_from(host).map_err(|_| "无效的主机名")?;
+    let port = authority
+        .port_u16()
+        .filter(|p| *p > 0)
+        .ok_or("请填写有效的端口号")?;
+    Ok((host.to_owned(), port))
 }
 
 /// `incus`'s own config directory: `~/.config/incus` on Linux,
 /// `~/Library/Application Support/incus` on macOS, both overridable with
 /// `$INCUS_CONF` — mirrors `shared/cliconfig.getConfigDir()` upstream.
-fn config_dir() -> Result<PathBuf, String> {
+pub fn config_dir() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("INCUS_CONF") {
         return Ok(PathBuf::from(p));
     }
