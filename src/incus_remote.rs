@@ -68,7 +68,12 @@ pub fn list_remotes() -> Result<Vec<Entry>, String> {
 }
 
 pub fn resolve(name: &str) -> Result<Arc<Remote>, String> {
-    resolve_named(name).map(Arc::new)
+    resolve_named(name, None).map(Arc::new)
+}
+
+/// Background refreshes must not silently follow a re-used remote name.
+pub fn resolve_entry(entry: &Entry) -> Result<Arc<Remote>, String> {
+    resolve_named(&entry.name, Some(&entry.address)).map(Arc::new)
 }
 
 pub fn default_remote_name() -> Result<String, String> {
@@ -104,7 +109,7 @@ fn load_config() -> Result<RawConfig, String> {
     serde_yaml::from_str(&raw).map_err(|e| format!("无法解析 {}: {e}", config_path.display()))
 }
 
-fn resolve_named(remote_name: &str) -> Result<Remote, String> {
+fn resolve_named(remote_name: &str, expected: Option<&str>) -> Result<Remote, String> {
     let config_dir = config_dir()?;
     let config = load_config()?;
     let remote = config
@@ -112,6 +117,9 @@ fn resolve_named(remote_name: &str) -> Result<Remote, String> {
         .get(remote_name)
         .ok_or_else(|| format!("配置中找不到 remote {remote_name:?}"))?;
 
+    if expected.is_some_and(|addr| addr != remote.addr) {
+        return Err("远端地址已更改，请刷新远端管理".into());
+    }
     if !remote.is_server() {
         return Err("该远端不是 Incus 实例服务器".into());
     }

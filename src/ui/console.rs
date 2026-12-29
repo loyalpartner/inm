@@ -14,7 +14,7 @@ use crate::scancode::{
     SPICE_BUTTON_EXTRA, SPICE_BUTTON_LEFT, SPICE_BUTTON_MIDDLE, SPICE_BUTTON_RIGHT,
     SPICE_BUTTON_SIDE,
 };
-use crate::{Workspace, theme};
+use crate::{Shortcut, Workspace, theme};
 
 /// Keep both windows in sync, including Back/Forward on five-button mice.
 pub(super) const POINTER_BUTTONS: [(GpuiMouseButton, i32); 5] = [
@@ -66,7 +66,7 @@ impl Workspace {
                     if matches!(
                         state.overlay,
                         crate::Overlay::None | crate::Overlay::Fullscreen(_)
-                    ) && super::fullscreen_shortcut(&event.keystroke)
+                    ) && state.bindings.find(&event.keystroke) == Some(Shortcut::Fullscreen)
                     {
                         if !event.is_held {
                             state.toggle_fullscreen(window, cx);
@@ -119,10 +119,10 @@ impl Workspace {
                 return;
             }
             if companion {
-                if key.key == "w" && !event.is_held {
+                if self.bindings.find(key) == Some(Shortcut::Close) && !event.is_held {
                     self.change_monitor(crate::ui::MonitorView::Both, cx);
                 }
-            } else if !event.is_held || key.key != "d" {
+            } else if !event.is_held {
                 self.handle_shortcut(&event.keystroke, window, cx);
             }
             return;
@@ -300,7 +300,10 @@ impl Workspace {
                                             .text_sm()
                                             .text_color(theme::accent())
                                             .hover(|el| el.text_color(theme::text()))
-                                            .child("＋ 连接 Windows  ⌘N")
+                                            .child(format!(
+                                                "＋ 连接 Windows  {}",
+                                                self.bindings.label(Shortcut::New)
+                                            ))
                                             .on_click(cx.listener(|s, _, w, cx| {
                                                 s.open_rdp(None, None, w, cx)
                                             })),
@@ -316,7 +319,10 @@ impl Workspace {
                                             .text_sm()
                                             .text_color(theme::text())
                                             .hover(|el| el.text_color(theme::accent()))
-                                            .child("快速跳转  ⌘P")
+                                            .child(format!(
+                                                "快速跳转  {}",
+                                                self.bindings.label(Shortcut::Palette)
+                                            ))
                                             .on_click(
                                                 cx.listener(|s, _, w, cx| s.open_palette(w, cx)),
                                             ),
@@ -327,7 +333,11 @@ impl Workspace {
                                     .mt_2()
                                     .text_xs()
                                     .text_color(theme::faint())
-                                    .child("⌘F 搜索  ·  ⌘B 侧栏  ·  ⌘1…9 切换  ·  ⌘W 关闭"),
+                                    .child(format!(
+                                        "{} 搜索  ·  {} 侧栏  ·  ⌘1…9 切换  ·  ⌘, 快捷键",
+                                        self.bindings.label(Shortcut::Search),
+                                        self.bindings.label(Shortcut::Sidebar)
+                                    )),
                             )
                         }),
                 )

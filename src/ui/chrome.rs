@@ -1,7 +1,7 @@
 //! The persistent window furniture: the sidebar's project tree, the tab bar
 //! that doubles as the titlebar, and the status strip along the bottom.
 
-use crate::Screenshot;
+use crate::{Screenshot, Shortcut};
 use gpui::{AppContext, Context};
 use gpui::{
     InteractiveElement, IntoElement, MouseButton as GpuiMouseButton, ParentElement, SharedString,
@@ -10,7 +10,7 @@ use gpui::{
 
 use gpui::rgb;
 
-use super::{element_id, status_dot};
+use super::status_dot;
 use crate::{Overlay, PowerAction, Severity, Workspace, theme, toggle_collapsed};
 
 #[derive(Clone)]
@@ -33,12 +33,84 @@ impl gpui::Render for TabDrag {
 }
 
 impl Workspace {
+    fn remote_status_rows(&self, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
+        self.incus
+            .remotes
+            .iter()
+            .filter_map(|entry| {
+                let current = entry.name == self.incus.current_remote.as_ref();
+                let (label, error) = if current {
+                    if !self.incus.vms.is_empty()
+                        || self
+                            .messages
+                            .iter()
+                            .any(|m| m.severity == Severity::ListError)
+                    {
+                        return None;
+                    }
+                    (
+                        if self.incus.refreshing {
+                            "加载中…"
+                        } else {
+                            "暂无实例"
+                        },
+                        None,
+                    )
+                } else {
+                    match self.inventory.others.get(entry.name.as_str()) {
+                        None => ("加载中…", None),
+                        Some(Err(e)) => ("不可用 · 重试", Some(e.clone())),
+                        Some(Ok((_, vms))) if vms.is_empty() => ("暂无实例", None),
+                        _ => return None,
+                    }
+                };
+                let name = entry.name.clone();
+                Some(
+                    div()
+                        .id(SharedString::from(format!("retry-{name}")))
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .truncate()
+                        .flex_shrink_0()
+                        .text_color(if error.is_some() {
+                            theme::danger()
+                        } else {
+                            theme::dim()
+                        })
+                        .child(format!("{name}  ·  {label}"))
+                        .when_some(error, |row, reason| {
+                            row.cursor_pointer()
+                                .hover(|el| el.bg(theme::hover()))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.report_notice(
+                                        format!("{name} · {reason}"),
+                                        crate::NOTICE_LIFETIME,
+                                        w,
+                                        cx,
+                                    );
+                                    s.refresh_inventory(w, cx);
+                                    cx.notify();
+                                }))
+                        }),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let total = self.incus.vms.len();
+        let total: usize = self.incus.vms.len()
+            + self
+                .inventory
+                .others
+                .values()
+                .filter_map(|r| r.as_ref().ok())
+                .map(|(_, v)| v.len())
+                .sum::<usize>();
         let filtering = !self.filter.is_empty();
 
         div()
@@ -66,11 +138,21 @@ impl Workspace {
                     .child(
                         div()
                             .id("remote-switcher-toggle")
+                            .debug_selector(|| "remote-switcher-toggle".into())
                             .cursor_pointer()
                             .text_xs()
                             .text_color(theme::dim())
                             .hover(|s| s.text_color(theme::text()))
-                            .min_w_0().truncate().child(format!("Incus · {} ▾", self.incus.current_remote))
+                            .min_w_0()
+                            .truncate()
+                            .child(format!(
+                                "Incus · {} ▾",
+                                if self.inventory.all {
+                                    "全部远端"
+                                } else {
+                                    self.incus.current_remote.as_ref()
+                                }
+                            ))
                             .on_click(cx.listener(|state, _, _, cx| {
                                 state.release_input();
                                 state.overlay = match state.overlay {
@@ -91,7 +173,7 @@ impl Workspace {
                             .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                             .child(format!("{total} 台 ⟳"))
                             .on_click(cx.listener(|state, _, window, cx| {
-                                state.refresh(window, cx);
+                                state.refresh_inventory(window, cx);
                             })),
                     ),
             )
@@ -101,16 +183,20 @@ impl Workspace {
                     .id("filter")
                     .track_focus(&self.filter_focus)
                     .key_context("Filter")
-                    .on_key_down(cx.listener(|state, event: &gpui::KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" && state.dismiss_overlay(window) {
-                            cx.notify();
-                            return;
-                        }
-                        if !matches!(state.overlay, Overlay::None) || state.handle_shortcut(&event.keystroke, window, cx) {
-                            return;
-                        }
-                        state.handle_filter_key(&event.keystroke, cx);
-                    }))
+                    .on_key_down(
+                        cx.listener(|state, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" && state.dismiss_overlay(window) {
+                                cx.notify();
+                                return;
+                            }
+                            if !matches!(state.overlay, Overlay::None)
+                                || state.handle_shortcut(&event.keystroke, window, cx)
+                            {
+                                return;
+                            }
+                            state.handle_filter_key(&event.keystroke, cx);
+                        }),
+                    )
                     .mx_2()
                     .my_2()
                     .px_2()
@@ -124,12 +210,16 @@ impl Workspace {
                         theme::border()
                     })
                     .text_xs()
-                    .text_color(if filtering { theme::text() } else { theme::faint() })
+                    .text_color(if filtering {
+                        theme::text()
+                    } else {
+                        theme::faint()
+                    })
                     .cursor_pointer()
                     .child(if filtering {
                         self.filter.clone()
                     } else {
-                        "搜索  ⌘F".to_string()
+                        format!("搜索  {}", self.bindings.label(Shortcut::Search))
                     }),
             )
             .child(
@@ -140,162 +230,212 @@ impl Workspace {
                     .pb_2()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(self.messages.iter().filter(|m| m.severity == Severity::ListError).map(|m| {
-                        div().px_3().py_1().text_xs().text_color(theme::danger()).child(m.text.clone())
-                    }))
-                    .children(self.incus.grouped.iter().map(|(project, vms)| {
-                        // A search implicitly expands, otherwise hits stay hidden.
-                        let collapsed = !filtering && self.incus.collapsed.contains(project);
-                        let project_for_click = project.clone();
-
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
+                    .children(
+                        self.messages
+                            .iter()
+                            .filter(|m| m.severity == Severity::ListError)
+                            .map(|m| {
                                 div()
-                                    .id(SharedString::from(format!("proj-{project}")))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_2()
+                                    .px_3()
                                     .py_1()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::hover()))
-                                    .child(
-                                        div()
-                                            .w(px(10.0))
-                                            .text_xs()
-                                            .text_color(theme::faint())
-                                            .child(if collapsed { "▸" } else { "▾" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(theme::dim())
-                                            .child(project.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::faint())
-                                            .child(format!("{}", vms.len())),
-                                    )
-                                    .on_click(cx.listener(move |state, _, _, cx| {
-                                        toggle_collapsed(&mut state.incus.collapsed, &project_for_click);
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(!collapsed, |el| {
-                                el.children(vms.iter().map(|vm| {
-                                    let key=self.incus_resource(&vm.id);
-                                    let is_active = self.active.as_ref() == Some(&key);
-                                    let opened = self.tabs.iter().find(|t| t.id == key);
-                                    let pending = self.connecting.iter().any(|p|p.id==key);
-                                    let running = vm.running();
-                                    let id_open = vm.id.clone();
-                                    let id_start = vm.id.clone();
-                                    let id_menu = vm.id.clone();
-
-                                    div()
-                                        .id(element_id(&vm.id, "vm"))
-                                        .group("row")
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .pl_5()
-                                        .pr_2()
-                                        .py_1()
-                                        .cursor_pointer()
-                                        .when(is_active, |s| s.bg(theme::selected()))
-                                        .hover(|s| s.bg(theme::hover()))
-                                        .child(status_dot(vm.state))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_sm()
-                                                .text_color(if running {
-                                                    theme::text()
-                                                } else {
-                                                    theme::dim()
-                                                })
-                                                .child(vm.id.name.clone()),
-                                        )
-                                        .when(!vm.location.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(theme::faint())
-                                                    .child(vm.location.clone()),
-                                            )
-                                        })
-                                        .when(pending, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::dim())
-                                                    .child("…"),
-                                            )
-                                        })
-                                        .when_some(opened.filter(|_| !pending), |el, tab| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::accent())
-                                                    .child(if tab.restored { "○" } else { "●" }),
-                                            )
-                                        })
-                                        .when(vm.startable() && !self.incus.changing.contains(&vm.id), |el| {
-                                            // Starting a VM is an explicit act,
-                                            // so it gets its own control rather
-                                            // than happening on row click.
-                                            el.child(
-                                                div()
-                                                    .id(element_id(&vm.id, "start"))
-                                                    .text_xs()
-                                                    .text_color(theme::faint())
-                                                    .hover(|s| s.text_color(theme::running()))
-                                                    .child("▶")
-                                                    .on_click(cx.listener(
-                                                        move |state, _, window, cx| {
-                                                            state.power_action(
-                                                                id_start.clone(),
-                                                                PowerAction::Start,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        .on_click(cx.listener(move |state, _, window, cx| {
-                                            state.overlay = Overlay::None;
-                                            if running {
-                                                state.open_or_focus(id_open.clone(), window, cx);
-                                            }
-                                        }))
-                                        .on_mouse_down(
-                                            GpuiMouseButton::Right,
-                                            cx.listener(move |state, event: &gpui::MouseDownEvent, _, cx| {
-                                                state.release_input();
-                                                state.overlay = Overlay::ContextMenu {
-                                                    id: id_menu.clone(),
-                                                    at: event.position,
-                                                    power_menu_open: false,
-                                                };
-                                                cx.notify();
-                                            }),
-                                        )
-                                }))
-                            })
-                    })),
+                                    .text_xs()
+                                    .text_color(theme::danger())
+                                    .child(m.text.clone())
+                            }),
+                    )
+                    .when(self.inventory.all, |tree| {
+                        tree.children(self.remote_status_rows(cx))
+                    })
+                    .children(
+                        self.incus
+                            .grouped
+                            .iter()
+                            .map(|group| self.render_project(group, cx)),
+                    ),
             )
             .child(self.render_rdp_sidebar(cx))
+    }
+
+    fn render_project(&self, group: &crate::inventory::Group, cx: &mut Context<Self>) -> gpui::Div {
+        let (remote, project, vms) = (&group.remote, &group.project, &group.vms);
+        let group_key: SharedString = format!("{}:{remote}{project}", remote.len()).into();
+
+        // A search implicitly expands, otherwise hits stay hidden.
+        let collapsed = self.filter.is_empty() && self.incus.collapsed.contains(&group_key);
+        let project_for_click = group_key.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("proj-{group_key}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hover()))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .text_xs()
+                            .text_color(theme::faint())
+                            .child(if collapsed { "▸" } else { "▾" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .truncate()
+                            .child(if self.inventory.all {
+                                SharedString::from(format!("{remote} / {project}"))
+                            } else {
+                                project.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::faint())
+                            .child(format!("{}", vms.len())),
+                    )
+                    .on_click(cx.listener(move |state, _, _, cx| {
+                        toggle_collapsed(&mut state.incus.collapsed, &project_for_click);
+                        cx.notify();
+                    })),
+            )
+            .when(!collapsed, |el| {
+                el.children(vms.iter().map(|vm| self.render_vm(remote, vm, cx)))
+            })
+    }
+
+    fn render_vm(
+        &self,
+        remote: &SharedString,
+        vm: &crate::Vm,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let key = crate::Resource::Incus {
+            remote: remote.clone(),
+            vm: vm.id.clone(),
+        };
+        let is_active = self.active.as_ref() == Some(&key);
+        let opened = self.tabs.iter().find(|t| t.id == key);
+        let pending = self.connecting.iter().any(|p| p.id == key);
+        let running = vm.running();
+
+        let start_remote = remote.clone();
+        let menu_remote = remote.clone();
+        let id_start = vm.id.clone();
+        let id_menu = vm.id.clone();
+
+        div()
+            .debug_selector(|| key.element_id("vm").to_string())
+            .id(key.element_id("vm"))
+            .group("row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pl_5()
+            .pr_2()
+            .py_1()
+            .cursor_pointer()
+            .when(is_active, |s| s.bg(theme::selected()))
+            .hover(|s| s.bg(theme::hover()))
+            .child(status_dot(vm.state))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(if running { theme::text() } else { theme::dim() })
+                    .child(vm.id.name.clone()),
+            )
+            .when(!vm.location.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme::faint())
+                        .child(vm.location.clone()),
+                )
+            })
+            .when(pending, |el| {
+                el.child(div().text_xs().text_color(theme::dim()).child("…"))
+            })
+            .when_some(opened.filter(|_| !pending), |el, tab| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::accent())
+                        .child(if tab.restored { "○" } else { "●" }),
+                )
+            })
+            .when(
+                vm.startable()
+                    && !self
+                        .incus
+                        .changing
+                        .contains(&(remote.clone(), vm.id.clone())),
+                |el| {
+                    // Starting a VM is an explicit act,
+                    // so it gets its own control rather
+                    // than happening on row click.
+                    el.child(
+                        div()
+                            .id(key.element_id("start"))
+                            .text_xs()
+                            .text_color(theme::faint())
+                            .hover(|s| s.text_color(theme::running()))
+                            .child("▶")
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                cx.stop_propagation();
+                                if !state.select_vm_source(&start_remote, &id_start, window, cx)
+                                    || !state
+                                        .incus
+                                        .vms
+                                        .iter()
+                                        .any(|v| v.id == id_start && v.startable())
+                                {
+                                    return;
+                                }
+                                state.power_action(
+                                    id_start.clone(),
+                                    PowerAction::Start,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                },
+            )
+            .on_click(cx.listener(move |state, _, window, cx| {
+                state.overlay = Overlay::None;
+                if running {
+                    state.open_vm_row(&key, window, cx);
+                }
+            }))
+            .on_mouse_down(
+                GpuiMouseButton::Right,
+                cx.listener(move |state, event: &gpui::MouseDownEvent, w, cx| {
+                    if !state.select_vm_source(&menu_remote, &id_menu, w, cx) {
+                        return;
+                    }
+                    state.release_input();
+                    state.overlay = Overlay::ContextMenu {
+                        id: id_menu.clone(),
+                        at: event.position,
+                        power_menu_open: false,
+                    };
+                    cx.notify();
+                }),
+            )
     }
 
     /// The titlebar strip: window chrome, sidebar toggle, and the tabs —
@@ -591,19 +731,15 @@ impl Workspace {
     /// A guest may be playing sound without generating display damage.
     pub(crate) fn watch_audio(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let mut previous = None;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(500))
                     .await;
                 if this
                     .update(cx, |s, cx| {
-                        let next = s
-                            .active_tab()
-                            .filter(|t| t.frame.is_some())
-                            .map(|t| (t.serial, t.handle.audio.status()));
-                        if next != previous {
-                            previous = next;
+                        if s.record_audio_changes()
+                            || matches!(&s.overlay, Overlay::Tools(tools) if !tools.settings)
+                        {
                             cx.notify();
                         }
                     })
@@ -837,11 +973,11 @@ impl Workspace {
                                 status_action("screenshot")
                                     .text_color(theme::accent())
                                     .child(if self.screenshot_task == Some(Screenshot::Copy) {
-                                        "复制中…"
+                                        "复制中…".to_string()
                                     } else if compact {
-                                        "截图复制"
+                                        "截图复制".to_string()
                                     } else {
-                                        "截图复制 ⌘⇧S"
+                                        format!("截图复制 {}", self.bindings.label(Shortcut::Copy))
                                     })
                                     .on_click(cx.listener(|s, _, w, cx| {
                                         s.screenshot(Screenshot::Copy, w, cx)
@@ -882,9 +1018,9 @@ impl Workspace {
                             status_action("toggle-split")
                                 .text_color(theme::text())
                                 .child(if self.split.is_some() {
-                                    "合并 ⌘D"
+                                    format!("合并 {}", self.bindings.label(Shortcut::Split))
                                 } else {
-                                    "分屏 ⌘D"
+                                    format!("分屏 {}", self.bindings.label(Shortcut::Split))
                                 })
                                 .on_click(cx.listener(|s, _, w, cx| s.toggle_split(w, cx))),
                         )
@@ -894,23 +1030,27 @@ impl Workspace {
                             status_action("toggle-fullscreen")
                                 .text_color(theme::text())
                                 .child(if window.is_fullscreen() {
-                                    "退出全屏"
+                                    "退出全屏".to_string()
                                 } else if compact {
-                                    "全屏"
+                                    "全屏".to_string()
                                 } else {
-                                    "全屏 ⌃⌘F"
+                                    format!("全屏 {}", self.bindings.label(Shortcut::Fullscreen))
                                 })
                                 .on_click(cx.listener(|s, _, w, cx| s.toggle_fullscreen(w, cx))),
                         )
                     })
-                    .when(!compact, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::faint())
-                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                        )
-                    }),
+                    .child(
+                        status_action("tools")
+                            .text_color(theme::dim())
+                            .child(if compact {
+                                "⋯"
+                            } else if tab.is_some() {
+                                "诊断"
+                            } else {
+                                "诊断与快捷键"
+                            })
+                            .on_click(cx.listener(|s, _, w, cx| s.open_tools(false, w, cx))),
+                    ),
             )
     }
 }

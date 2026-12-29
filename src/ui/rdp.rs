@@ -53,6 +53,7 @@ pub(crate) struct RdpDialog {
     // separately so cancelling a retry never destroys the only snapshot.
     mode: DialogMode,
     address: String,
+    guest: Option<GuestAddresses>,
     username: String,
     password: Zeroizing<String>,
     name: String,
@@ -66,7 +67,68 @@ pub(crate) struct RdpDialog {
     busy: bool,
 }
 
+struct GuestAddresses {
+    token: uuid::Uuid,
+    choices: Vec<(String, String)>,
+    hint: &'static str,
+    edited: bool,
+}
+
 impl RdpDialog {
+    fn apply_addresses(
+        &mut self,
+        token: uuid::Uuid,
+        result: Result<Vec<(String, String)>, String>,
+    ) {
+        let Some(guest) = self.guest.as_mut().filter(|g| g.token == token) else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let Ok(choices) = result else {
+            guest.hint = "无法读取来宾网络，请手动填写本机可达的地址";
+            return;
+        };
+        guest.hint = match choices.as_slice() {
+            [] => "未发现可用地址，请手动填写",
+            [(_, ip)] if !guest.edited && self.address.is_empty() && self.password.is_empty() => {
+                self.address = ip.clone();
+                if self.field == 0 {
+                    self.field = 1;
+                }
+                "已填入来宾地址，可手动修改。请确认本机能直接访问该地址"
+            }
+            _ => "选择本机可达的网卡地址，或手动填写",
+        };
+        guest.choices = choices;
+    }
+
+    fn select_address(&mut self, token: uuid::Uuid, index: usize) {
+        if self.busy {
+            return;
+        }
+        let Some((_, ip)) = self
+            .guest
+            .as_ref()
+            .filter(|g| g.token == token)
+            .and_then(|g| g.choices.get(index))
+        else {
+            return;
+        };
+        if *ip != self.address {
+            self.address = ip.clone();
+            self.clear_login();
+        }
+        self.error = None;
+        self.field = 1;
+    }
+
+    fn clear_login(&mut self) {
+        self.password.zeroize();
+        self.remember = false;
+    }
+
     fn field_mut(&mut self) -> &mut String {
         match self.field {
             0 => &mut self.address,
@@ -111,6 +173,44 @@ impl Workspace {
             }
         }
         self.open_rdp(Some(profile), None, window, cx)
+    }
+
+    pub(super) fn open_vm_rdp(
+        &mut self,
+        id: crate::VmId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.incus.vms.iter().any(|v| v.id == id && v.running()) {
+            return;
+        }
+        self.open_rdp(None, None, window, cx);
+        let Overlay::Rdp(form) = &mut self.overlay else {
+            return;
+        };
+        form.name = id.name.to_string();
+        form.group = format!("{}/{}", self.incus.current_remote, id.project);
+        let token = uuid::Uuid::new_v4();
+        form.guest = Some(GuestAddresses {
+            token,
+            choices: vec![],
+            hint: "正在读取来宾网卡… 也可直接输入地址",
+            edited: false,
+        });
+        let remote = self.incus.remote.clone();
+        cx.spawn(async move |this, cx| {
+            let result = crate::session::runtime()
+                .spawn(async move { crate::incus::rdp_addresses(remote?.as_ref(), &id).await })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |s, cx| {
+                if let Overlay::Rdp(form) = &mut s.overlay {
+                    form.apply_addresses(token, result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_rdp(
@@ -314,6 +414,7 @@ impl Workspace {
             retry,
         );
         self.active_tab_mut().unwrap().rdp = Some(connection.control);
+        self.log_session(serial, "开始连接");
         let mut notices = connection.notices;
         cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt;
@@ -360,6 +461,24 @@ impl Workspace {
             | EventNotice::Frame(_)
             | EventNotice::Wake => false,
         };
+        let message = match &event {
+            EventNotice::Certificate(_) => Some("等待确认证书"),
+            EventNotice::ResizeFallback => Some("回退到固定分辨率"),
+            EventNotice::Wake => Some("本机已唤醒"),
+            EventNotice::Reconnecting(_) if reset => Some("连接中断，正在重连"),
+            EventNotice::Frame(_) if self.tabs[index].reconnecting.is_some() => Some("连接已恢复"),
+            EventNotice::Frame(_) if !self.tabs[index].received_frame => Some("已收到首帧"),
+            EventNotice::DualMonitor(true) if self.tabs[index].dual_requested() => {
+                Some("服务器确认双屏")
+            }
+            EventNotice::DualMonitor(false) if self.tabs[index].dual_requested() => {
+                Some("已回退到完整桌面")
+            }
+            _ => None,
+        };
+        if let Some(text) = message {
+            self.log_session(serial, text);
+        }
         // Cookie reconnects can omit the layout. Keep the last confirmation
         // only while the desktop dimensions are still compatible with it.
         let lost_layout = self.tabs[index].dual_confirmed
@@ -485,7 +604,7 @@ impl Workspace {
         }
         let shortcut = key.modifiers.platform || key.modifiers.control;
         form.error = None;
-        let editing_target = form.field < 2;
+        let previous = (form.field < 2).then(|| form.field_mut().clone());
         match key.key.as_str() {
             "tab" => {
                 let step = if key.modifiers.shift { 4 } else { 1 };
@@ -493,11 +612,15 @@ impl Workspace {
                 if form.mode == DialogMode::Edit && !cfg!(target_os = "macos") && form.field == 2 {
                     form.field = (form.field + step) % 5
                 }
+                return;
             }
             "enter" if form.mode == DialogMode::Edit => {
                 return self.submit_rdp(Action::Save, window, cx);
             }
-            "enter" if form.field < 2 => form.field += 1,
+            "enter" if form.field < 2 => {
+                form.field += 1;
+                return;
+            }
             "enter" => return self.submit_rdp(Action::Connect, window, cx),
             "backspace" if shortcut => form.field_mut().zeroize(),
             "backspace" => {
@@ -525,15 +648,18 @@ impl Workspace {
             }
             _ => {}
         }
-        // Editing the host or user must never carry a previous login over.
-        if editing_target
-            && let Some(old) = form
-                .id
-                .and_then(|id| self.rdp.items.iter().find(|p| p.id == id))
-            && old.credential.is_some()
-            && (old.address != form.address || old.username != form.username)
+        // Navigation is not an edit, even if the VM lookup is still in flight.
+        if let Some(previous) = previous
+            && previous != *form.field_mut()
         {
-            form.remember = false;
+            if form.field == 0
+                && let Some(guest) = &mut form.guest
+            {
+                guest.edited = true;
+            }
+            if !form.password.is_empty() || form.id.is_some() {
+                form.clear_login();
+            }
         }
     }
 
@@ -817,7 +943,7 @@ impl Workspace {
             .id
             .and_then(|id| self.rdp.items.iter().find(|p| p.id == id))
             .is_some_and(|p| p.credential.is_some());
-        let mut panel = div()
+        let dialog = div()
             .id("rdp-dialog")
             .track_focus(&self.remote_focus)
             .on_key_down(
@@ -827,10 +953,9 @@ impl Workspace {
             .flex_col()
             .w(px(480.))
             .max_w(relative(0.95))
-            .max_h(relative(0.92))
-            .overflow_y_scroll()
-            .p_5()
-            .gap_3()
+            .max_h(relative(0.94))
+            .p_4()
+            .gap_2()
             .rounded_lg()
             .bg(theme::panel())
             .border_1()
@@ -843,7 +968,14 @@ impl Workspace {
                     .text_base()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child("Windows 远程桌面"),
-            )
+            );
+        let mut panel = div()
+            .id("rdp-fields")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_2()
             .child(div().text_xs().text_color(theme::dim()).child(if open {
                 "编辑已保存的配置。更改将在下一次连接时生效。"
             } else if matches!(form.mode, DialogMode::Retry(_)) {
@@ -851,6 +983,48 @@ impl Workspace {
             } else {
                 "RDP 直连 · 使用 NLA 验证 · 临时连接不保存密码"
             }));
+        if let Some(guest) = &form.guest {
+            let token = guest.token;
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .text_xs()
+                    .child(div().text_color(theme::dim()).child(guest.hint))
+                    .child(
+                        div()
+                            .id("guest-addresses")
+                            .max_h(px(94.))
+                            .overflow_y_scroll()
+                            .children(guest.choices.iter().enumerate().map(
+                                |(index, (iface, ip))| {
+                                    let selected = &form.address == ip;
+                                    div()
+                                        .id(("guest-address", index))
+                                        .debug_selector(move || format!("guest-address-{index}"))
+                                        .rounded_md()
+                                        .px_2()
+                                        .py_1()
+                                        .cursor_pointer()
+                                        .truncate()
+                                        .when(selected, |el| {
+                                            el.bg(theme::selected()).text_color(theme::accent())
+                                        })
+                                        .hover(|el| el.bg(theme::hover()))
+                                        .child(format!("{iface}  ·  {ip}"))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if let Overlay::Rdp(form) = &mut s.overlay {
+                                                form.select_address(token, index);
+                                                cx.notify();
+                                            }
+                                        }))
+                                },
+                            )),
+                    ),
+            );
+        }
         let fields = [
             (
                 "地址",
@@ -1057,14 +1231,6 @@ impl Workspace {
                     })),
             );
         }
-        if let Some(error) = &form.error {
-            panel = panel.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::danger())
-                    .child(error.clone()),
-            )
-        }
         let mut actions = div()
             .flex()
             .items_center()
@@ -1127,7 +1293,14 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .bg(theme::tint(theme::bg(), 0.68))
-                .child(panel.child(actions)),
+                .child(
+                    dialog
+                        .child(panel)
+                        .when_some(form.error.clone(), |d, e| {
+                            d.child(div().text_xs().text_color(theme::danger()).child(e))
+                        })
+                        .child(actions),
+                ),
         )
     }
 
@@ -1238,5 +1411,88 @@ impl Workspace {
             let _ = request.reply.send(trust);
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    fn guest_form(token: uuid::Uuid) -> RdpDialog {
+        RdpDialog {
+            guest: Some(GuestAddresses {
+                token,
+                choices: vec![],
+                hint: "",
+                edited: false,
+            }),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn delayed_lookup_never_retargets_another_dialog_or_user_input() {
+        let token = uuid::Uuid::new_v4();
+        let mut form = guest_form(token);
+        let one = vec![("lan".into(), "192.0.2.1".into())];
+        form.apply_addresses(uuid::Uuid::new_v4(), Ok(one.clone()));
+        assert!(form.address.is_empty());
+        form.address = "manual".into();
+        form.apply_addresses(token, Ok(one.clone()));
+        assert_eq!(form.address, "manual");
+        form.address.clear();
+        form.guest.as_mut().unwrap().edited = true;
+        form.apply_addresses(token, Ok(one.clone()));
+        assert!(form.address.is_empty());
+        let mut form = guest_form(token);
+        form.apply_addresses(token, Ok(one));
+        assert_eq!(form.address, "192.0.2.1");
+        assert_eq!(form.field, 1);
+    }
+    #[test]
+    fn choosing_a_different_nic_clears_credentials_and_brackets_ipv6() {
+        let token = uuid::Uuid::new_v4();
+        let mut form = guest_form(token);
+        form.apply_addresses(
+            token,
+            Ok(vec![
+                ("lan".into(), "192.0.2.1".into()),
+                ("lan2".into(), "2001:db8::1".into()),
+            ]),
+        );
+        assert!(form.address.is_empty());
+        form.select_address(token, 0);
+        form.username = "guest".into();
+        *form.password = "fixture".into();
+        form.remember = true;
+        form.select_address(token, 1);
+        assert!(form.password.is_empty() && !form.remember);
+        assert_eq!(form.profile().unwrap().address, "[2001:db8::1]:3389");
+    }
+
+    #[gpui::test]
+    fn navigation_allows_lookup_and_editing_an_address_clears_the_previous_password(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(crate::tests::manager);
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                s.incus.vms[0].state = crate::incus::Status::Running;
+                s.open_vm_rdp(s.incus.vms[0].id.clone(), w, cx);
+                s.rdp_key(&gpui::Keystroke::parse("tab").unwrap(), w, cx);
+                let Overlay::Rdp(form) = &mut s.overlay else {
+                    panic!()
+                };
+                let token = form.guest.as_ref().unwrap().token;
+                form.apply_addresses(token, Ok(vec![("eth0".into(), "192.0.2.3".into())]));
+                assert_eq!(form.address, "192.0.2.3");
+                form.field = 0;
+                *form.password = "typed".into();
+                form.remember = true;
+                s.rdp_key(&gpui::Keystroke::parse("backspace").unwrap(), w, cx);
+                let Overlay::Rdp(form) = &s.overlay else {
+                    panic!()
+                };
+                assert!(form.password.is_empty() && !form.remember);
+            })
+        });
     }
 }

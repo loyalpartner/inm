@@ -66,7 +66,7 @@ impl Workspace {
         self.release_input();
         let mut manager = RemoteManager::default();
         match incus_remote::list_remotes() {
-            Ok(entries) => self.incus.remotes = entries,
+            Ok(entries) => self.replace_remotes(entries, window, cx),
             Err(e) => manager.error = Some(e),
         }
         self.overlay = Overlay::Remotes(Box::new(manager));
@@ -215,25 +215,37 @@ impl Workspace {
                     return;
                 }
                 m.notice = Some(format!("{} · {}已完成", change.name, change.action.label()));
-                match incus_remote::list_remotes() {
-                    Ok(entries) => state.incus.remotes = entries,
-                    Err(e) => m.error = Some(e),
-                }
-                match change.action {
-                    Action::Rename => state.rekey_remote(&change.name, Some(&change.value)),
-                    Action::Address | Action::Remove => state.rekey_remote(&change.name, None),
-                    _ => {}
-                }
-                if state.incus.current_remote == change.name {
-                    match change.action {
-                        Action::Rename => state.incus.current_remote = change.value.into(),
-                        Action::Address | Action::Add => {
-                            let remote = incus_remote::resolve(&change.name);
-                            state.activate_remote(change.name.into(), remote, window, cx);
-                        }
-                        _ => {}
+                let entries = incus_remote::list_remotes().unwrap_or_else(|error| {
+                    m.error = Some(error);
+                    // Do not use an old address after a successful mutation,
+                    // even if the CLI configuration cannot be read back yet.
+                    let mut fallback = state.incus.remotes.clone();
+                    if matches!(change.action, Action::Remove | Action::Address) {
+                        fallback.retain(|r| r.name != change.name);
+                    } else if change.action == Action::Rename
+                        && let Some(r) = fallback.iter_mut().find(|r| r.name == change.name)
+                    {
+                        r.name = change.value.clone();
                     }
+                    fallback
+                });
+                if change.action == Action::Rename {
+                    state.rekey_remote(&change.name, Some(&change.value));
+                    if let Some(r) = state
+                        .incus
+                        .remotes
+                        .iter_mut()
+                        .find(|r| r.name == change.name)
+                    {
+                        r.name = change.value.clone();
+                    }
+                    if state.incus.current_remote == change.name {
+                        state.incus.current_remote = change.value.into();
+                    }
+                    // The renamed entry may already match the reloaded list.
+                    state.show_inventory(state.inventory.all, cx);
                 }
+                state.replace_remotes(entries, window, cx);
             })
             .ok();
         })

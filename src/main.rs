@@ -1,7 +1,11 @@
 mod audio;
+mod diagnostics;
+mod shortcuts;
+use shortcuts::Action as Shortcut;
 mod incus;
 mod incus_remote;
 mod input_source;
+mod inventory;
 mod provider;
 mod rdp;
 mod rdp_clipboard;
@@ -170,6 +174,9 @@ fn toggle_collapsed(list: &mut Vec<SharedString>, key: &SharedString) {
 /// connected while in the background, which is the point — switching back is
 /// instant instead of a fresh connect.
 struct ConsoleTab {
+    frames: diagnostics::Frames,
+    last_audio: Option<audio::AudioStatus>,
+    started: std::time::Instant,
     serial: u64,
     id: Resource,
     handle: session::ConsoleHandle,
@@ -222,6 +229,13 @@ struct Palette {
     /// The highlighted resource itself. An index would silently point at a different
     /// machine when the background refresh reorders the matches.
     selected: Option<Resource>,
+}
+
+impl Palette {
+    fn position(&self, rows: &[Choice]) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        rows.iter().position(|row| &row.id == id)
+    }
 }
 
 /// How long a notice stays on the status bar before it takes itself down.
@@ -285,6 +299,7 @@ enum Overlay {
     Palette(Palette),
     /// The sidebar header's remote list.
     RemoteSwitcher,
+    Tools(Box<ui::Tools>),
     Fullscreen(ui::FullscreenMenu),
     Remotes(Box<ui::RemoteManager>),
     Rdp(Box<ui::RdpDialog>),
@@ -343,14 +358,14 @@ struct IncusProvider {
     remote: Result<Arc<Remote>, String>,
     refreshing: bool,
     refresh_again: bool,
-    changing: HashSet<VmId>,
+    changing: HashSet<(SharedString, VmId)>,
     details_seq: u64,
     vms: Vec<Vm>,
     collapsed: Vec<SharedString>,
     /// `vms` grouped by project and filtered, cached because `render` runs on
     /// every delivered video frame while this only changes on a refresh or a
     /// filter edit.
-    grouped: Vec<(SharedString, Vec<Vm>)>,
+    grouped: Vec<inventory::Group>,
     /// Remotes read from the `incus` CLI's own `config.yml` (only the ones
     /// that are actual Incus servers, not plain image servers).
     remotes: Vec<incus_remote::Entry>,
@@ -368,7 +383,10 @@ struct IncusProvider {
 }
 
 struct Workspace {
+    history: diagnostics::History,
+    bindings: shortcuts::Bindings,
     incus: IncusProvider,
+    inventory: inventory::Inventory,
     rdp: rdp::RdpProvider,
     rdp_section: ui::RdpSection,
     rdp_activity_write: Option<gpui::Task<()>>,
@@ -456,6 +474,9 @@ impl Workspace {
         host_layout: scancode::HostLayout,
     ) -> Self {
         Self {
+            history: Default::default(),
+            bindings: Default::default(),
+            inventory: Default::default(),
             incus: IncusProvider {
                 remote,
                 refreshing: false,
@@ -553,7 +574,12 @@ impl Workspace {
         match result {
             Ok(vms) => self.set_vms(vms),
             Err(msg) => {
-                self.push_message(msg.into(), Severity::ListError);
+                let text = if self.inventory.all {
+                    format!("{} · {msg}", self.incus.current_remote)
+                } else {
+                    msg
+                };
+                self.push_message(text.into(), Severity::ListError);
             }
         }
         true
@@ -564,15 +590,17 @@ impl Workspace {
         self.dismiss_overlay(window);
         cx.notify();
         if self.incus.current_remote == name && self.incus.remote.is_ok() {
+            self.show_inventory(false, cx);
             return;
         }
-        let remote = match incus_remote::resolve(&name) {
+        let remote = match self.configured_remote(&name) {
             Ok(remote) => remote,
             Err(msg) => {
                 self.report_error(msg);
                 return;
             }
         };
+        self.show_inventory(false, cx);
         self.activate_remote(name, Ok(remote), window, cx);
     }
 
@@ -590,13 +618,15 @@ impl Workspace {
         self.incus.remote = remote;
         self.incus.refreshing = false;
         self.incus.refresh_again = false;
-        self.incus.changing.clear();
-        self.incus.collapsed.clear();
+
+        if !self.inventory.all {
+            self.incus.collapsed.clear();
+        }
 
         self.incus.vms.clear();
-        self.incus.grouped.clear();
         self.messages.retain(|m| m.severity != Severity::ListError);
         self.incus.current_remote = name;
+        self.regroup();
         self.incus.remote_epoch += 1;
         self.refresh(window, cx);
         self.start_event_listener(window, cx);
@@ -706,7 +736,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(WATCHDOG_INTERVAL).await;
                 let alive = this
-                    .update_in(cx, |state, window, cx| state.refresh(window, cx))
+                    .update_in(cx, |state, window, cx| state.refresh_inventory(window, cx))
                     .is_ok();
                 if !alive {
                     break;
@@ -811,7 +841,8 @@ impl Workspace {
                 self.fullscreen.hide();
                 true
             }
-            Overlay::Rdp(_)
+            Overlay::Tools(_)
+            | Overlay::Rdp(_)
             | Overlay::Remotes(_)
             | Overlay::Details { .. }
             | Overlay::Rename { .. }
@@ -884,7 +915,8 @@ impl Workspace {
             return;
         };
         let epoch = self.incus.remote_epoch;
-        if !self.incus.changing.insert(id.clone()) {
+        let target_key = (self.incus.current_remote.clone(), id.clone());
+        if !self.incus.changing.insert(target_key.clone()) {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
@@ -894,15 +926,7 @@ impl Workspace {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update_in(cx, |state, window, cx| {
-                if state.incus.remote_epoch != epoch {
-                    return;
-                }
-                state.incus.changing.remove(&id);
-                if let Err(msg) = result {
-                    state.report_error(format!("{}/{}：{msg}", id.project, id.name));
-                }
-                state.refresh(window, cx);
-                cx.notify();
+                state.finish_vm_action(target_key, epoch, result, window, cx);
             })
             .ok();
         })
@@ -1003,6 +1027,7 @@ impl Workspace {
         if tab.disconnected.is_some() {
             return false;
         }
+        self.history.log(serial, &tab.id, "连接已断开");
         let reason = tab
             .handle
             .failure()
@@ -1040,6 +1065,9 @@ impl Workspace {
                 self.release_input();
             }
             let mut tab = self.tabs.remove(pos);
+            if !tab.restored && tab.disconnected.is_none() {
+                self.history.log(tab.serial, &tab.id, "已关闭标签");
+            }
             if tab.restored
                 && let Some(pending) = self.connecting.iter().find(|p| &p.id == id)
             {
@@ -1136,6 +1164,9 @@ impl Workspace {
         retry: Option<u64>,
     ) {
         let tab = ConsoleTab {
+            frames: Default::default(),
+            last_audio: None,
+            started: std::time::Instant::now(),
             serial,
             id: id.clone(),
             handle,
@@ -1219,6 +1250,10 @@ impl Workspace {
                         let Some(tab) = state.tabs.iter_mut().find(|t| t.serial == serial) else {
                             return false;
                         };
+                        if tab.frame.is_none() {
+                            state.history.log(serial, &tab.id, "已收到首帧");
+                        }
+                        tab.frames.delivered();
                         let previous = tab.frame.replace(image);
                         // Each frame is a distinct RenderImage, so its
                         // atlas entry must be released explicitly or the
@@ -1283,6 +1318,15 @@ impl Workspace {
         ));
         self.connecting.retain(|p| p.serial != serial);
         self.reveal_tab = true;
+        self.history.log(
+            serial,
+            &id,
+            if force {
+                "正在接管控制台"
+            } else {
+                "开始连接"
+            },
+        );
         self.connecting.push(Pending {
             id: id.clone(),
             serial,
@@ -1351,6 +1395,7 @@ impl Workspace {
                 Err(err) => {
                     this.update(cx, |state, cx| {
                         state.cancel_pending(serial);
+                        state.history.log(serial, &id, "连接失败");
                         state.report_error(err.message());
                         cx.notify();
                     })
@@ -1379,7 +1424,8 @@ impl Workspace {
             return;
         };
         let epoch = self.incus.remote_epoch;
-        if !self.incus.changing.insert(id.clone()) {
+        let target_key = (self.incus.current_remote.clone(), id.clone());
+        if !self.incus.changing.insert(target_key.clone()) {
             return;
         }
         cx.notify();
@@ -1390,15 +1436,7 @@ impl Workspace {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update_in(cx, |state, window, cx| {
-                if state.incus.remote_epoch != epoch {
-                    return;
-                }
-                state.incus.changing.remove(&id);
-                if let Err(msg) = result {
-                    state.report_error(format!("{}/{}：{msg}", id.project, id.name));
-                }
-                state.refresh(window, cx);
-                cx.notify();
+                state.finish_vm_action(target_key, epoch, result, window, cx);
             })
             .ok();
         })
@@ -1670,55 +1708,49 @@ impl Workspace {
         if !keystroke.modifiers.platform {
             return false;
         }
-        if ui::fullscreen_shortcut(keystroke) {
-            self.toggle_fullscreen(window, cx);
-            return true;
-        }
-        match keystroke.key.as_str() {
-            "d" if !keystroke.modifiers.shift
-                && !keystroke.modifiers.control
-                && !keystroke.modifiers.alt =>
-            {
-                self.toggle_split(window, cx)
+        let m = keystroke.modifiers;
+        if !m.shift && !m.control && !m.alt {
+            if keystroke.key == "," {
+                self.open_tools(true, window, cx);
+                return true;
             }
-            "w" => {
+            if let Ok(digit @ 1..=9) = keystroke.key.parse::<usize>() {
+                if let Some(id) = self.tabs.get(digit - 1).map(|t| t.id.clone()) {
+                    self.set_active(Some(id));
+                    window.focus(&self.console_focus);
+                    cx.notify();
+                }
+                return true;
+            }
+        }
+        let Some(action) = self.bindings.find(keystroke) else {
+            return false;
+        };
+        match action {
+            Shortcut::Fullscreen => self.toggle_fullscreen(window, cx),
+            Shortcut::Diagnostics => self.open_tools(false, window, cx),
+            Shortcut::Split => self.toggle_split(window, cx),
+            Shortcut::Close => {
                 if let Some(id) = self.active.clone() {
                     self.close_tab(&id);
                     cx.notify();
                 }
             }
-            "s" | "S" if keystroke.modifiers.shift => self.screenshot(
-                if keystroke.modifiers.alt {
-                    Screenshot::Save
-                } else {
-                    Screenshot::Copy
-                },
-                window,
-                cx,
-            ),
-            "r" => self.refresh(window, cx),
-            "b" if self.fullscreen.active => self.toggle_toolbar(cx),
-            "f" if self.fullscreen.active => self.open_palette(window, cx),
-            "b" => {
+            Shortcut::Copy => self.screenshot(Screenshot::Copy, window, cx),
+            Shortcut::Save => self.screenshot(Screenshot::Save, window, cx),
+            Shortcut::Refresh => self.refresh_inventory(window, cx),
+            Shortcut::Sidebar if self.fullscreen.active => self.toggle_toolbar(cx),
+            Shortcut::Sidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 cx.notify();
             }
-            "f" => {
+            Shortcut::Search if !self.fullscreen.active => {
                 self.sidebar_visible = true;
                 window.focus(&self.filter_focus);
                 cx.notify();
             }
-            "p" => self.open_palette(window, cx),
-            "n" => self.open_rdp(None, None, window, cx),
-            digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
-                let index = digit.parse::<usize>().unwrap_or(1) - 1;
-                if let Some(id) = self.tabs.get(index).map(|t| t.id.clone()) {
-                    self.set_active(Some(id));
-                    window.focus(&self.console_focus);
-                    cx.notify();
-                }
-            }
-            _ => return false,
+            Shortcut::Palette | Shortcut::Search => self.open_palette(window, cx),
+            Shortcut::New => self.open_rdp(None, None, window, cx),
         }
         true
     }
@@ -1729,8 +1761,16 @@ impl Workspace {
             query: String::new(),
             selected: None,
         });
+        self.select_first_match();
         window.focus(&self.palette_focus);
         cx.notify();
+    }
+
+    fn select_first_match(&mut self) {
+        let first = self.palette_matches().into_iter().next().map(|row| row.id);
+        if let Some(palette) = self.overlay.palette_mut() {
+            palette.selected = first;
+        }
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1746,12 +1786,12 @@ impl Workspace {
         };
         let needle = palette.query.to_lowercase();
         let mut matches: Vec<_> = self
-            .incus
-            .vms
-            .iter()
-            .filter(|vm| self.matches_vm(vm, &needle))
-            .map(|vm| Choice {
-                id: self.incus_resource(&vm.id),
+            .matching_vms(&needle)
+            .map(|(remote, vm)| Choice {
+                id: Resource::Incus {
+                    remote: remote.clone(),
+                    vm: vm.id.clone(),
+                },
                 state: Some(vm.state),
             })
             .chain(
@@ -1787,24 +1827,11 @@ impl Workspace {
         matches
     }
 
-    fn matches_vm(&self, vm: &Vm, needle: &str) -> bool {
-        needle.is_empty()
-            || vm.id.name.to_lowercase().contains(needle)
-            || vm.id.project.to_lowercase().contains(needle)
-            || self.incus.current_remote.to_lowercase().contains(needle)
-            || "incus".contains(needle)
-    }
-
     fn open_choice(&mut self, row: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         self.close_palette(window, cx);
         match &row.id {
             Resource::Rdp(profile) => self.open_profile(profile, window, cx),
-            Resource::Incus { vm, remote }
-                if remote == &self.incus.current_remote && row.available() =>
-            {
-                self.open_or_focus(vm.clone(), window, cx)
-            }
-            _ => self.report_error("该虚拟机未运行或远端已改变"),
+            Resource::Incus { .. } => self.open_vm_row(&row.id, window, cx),
         }
     }
 
@@ -1814,73 +1841,58 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches = self.palette_matches();
+        let cycle = self.bindings.find(keystroke) == Some(Shortcut::Palette);
         let Some(palette) = self.overlay.palette_mut() else {
             return;
         };
-
-        // Resolve the highlight against the list as it stands right now, so a
-        // background refresh that reorders or removes rows cannot leave the
-        // selection pointing at a machine the user never highlighted.
-        let current = palette
-            .selected
-            .as_ref()
-            .and_then(|id| matches.iter().position(|vm| &vm.id == id))
-            .unwrap_or(0);
-        let last = matches.len().saturating_sub(1);
-        let select = |index: usize, palette: &mut Palette| {
-            palette.selected = matches.get(index).map(|vm| vm.id.clone());
-        };
-
-        // Readline-style navigation alongside the arrows: ⌃P/⌃N, and ⌘P
-        // cycles down so holding Cmd and tapping P walks the list.
-        if keystroke.modifiers.control || keystroke.modifiers.platform {
-            match keystroke.key.as_str() {
-                "p" if keystroke.modifiers.control => select(current.saturating_sub(1), palette),
-                "n" if keystroke.modifiers.control => select((current + 1).min(last), palette),
-                // ⌘P again: wrap around rather than stopping at the bottom.
-                "p" => select(if current >= last { 0 } else { current + 1 }, palette),
-                "u" if keystroke.modifiers.control => {
-                    palette.query.clear();
-                    palette.selected = None;
-                }
-                _ => return,
-            }
-            cx.notify();
+        let key = keystroke.key.as_str();
+        let m = keystroke.modifiers;
+        let modified = m.control || m.platform;
+        if !modified && key == "escape" {
+            self.close_palette(window, cx);
             return;
         }
 
-        match keystroke.key.as_str() {
-            "escape" => {
-                self.close_palette(window, cx);
+        // Only a query edit can change the selection implicitly. In particular
+        // an incoming server snapshot must never retarget an Enter press.
+        if !cycle && m.control && key == "u" {
+            palette.query.clear();
+        } else if !modified && key == "backspace" {
+            palette.query.pop();
+        } else if cycle
+            || matches!((modified, key), (false, "up" | "down" | "enter"))
+            || (m.control && matches!(key, "p" | "n"))
+        {
+            let rows = self.palette_matches();
+            let Some(palette) = self.overlay.palette_mut() else {
                 return;
-            }
-            "backspace" => {
-                palette.query.pop();
-                palette.selected = None;
-            }
-            "down" => select((current + 1).min(last), palette),
-            "up" => select(current.saturating_sub(1), palette),
-            "enter" => {
-                let chosen = palette
-                    .selected
-                    .as_ref()
-                    .and_then(|id| matches.iter().find(|vm| &vm.id == id).cloned())
-                    .or_else(|| matches.first().cloned());
-                if let Some(vm) = chosen {
-                    self.open_choice(&vm, window, cx);
+            };
+            let current = palette.position(&rows);
+            if !modified && key == "enter" {
+                if let Some(i) = current {
+                    self.open_choice(&rows[i], window, cx);
                 }
                 return;
             }
-            _ => {
-                if let Some(ch) = keystroke.key_char.as_ref()
-                    && ch.chars().all(|c| !c.is_control())
-                {
-                    palette.query.push_str(ch);
-                    palette.selected = None;
-                }
-            }
+            let last = rows.len().saturating_sub(1);
+            let index = match current {
+                None => 0,
+                Some(i) if cycle && i == last => 0,
+                Some(i) if !cycle && matches!(key, "up" | "p") => i.saturating_sub(1),
+                Some(i) => (i + 1).min(last),
+            };
+            palette.selected = rows.get(index).map(|row| row.id.clone());
+            cx.notify();
+            return;
+        } else if !modified
+            && let Some(text) = &keystroke.key_char
+            && !text.chars().any(char::is_control)
+        {
+            palette.query.push_str(text);
+        } else {
+            return;
         }
+        self.select_first_match();
         cx.notify();
     }
 
@@ -1905,25 +1917,13 @@ impl Workspace {
     }
 
     fn set_vms(&mut self, vms: Vec<Vm>) {
+        if let Overlay::ContextMenu { id, .. } = &self.overlay
+            && !vms.iter().any(|v| &v.id == id)
+        {
+            self.overlay = Overlay::None;
+        }
         self.incus.vms = vms;
         self.regroup();
-    }
-
-    /// Rebuild the sidebar's grouped/filtered view. Called only when `vms` or
-    /// `filter` changes — never from `render`.
-    fn regroup(&mut self) {
-        let needle = self.filter.to_lowercase();
-        let mut groups: Vec<(SharedString, Vec<Vm>)> = Vec::new();
-        for vm in &self.incus.vms {
-            if !self.matches_vm(vm, &needle) {
-                continue;
-            }
-            match groups.last_mut() {
-                Some((project, list)) if *project == vm.id.project => list.push(vm.clone()),
-                _ => groups.push((vm.id.project.clone(), vec![vm.clone()])),
-            }
-        }
-        self.incus.grouped = groups;
     }
 }
 
@@ -2003,6 +2003,7 @@ impl Render for Workspace {
             .children(self.render_rename(cx))
             .children(self.render_remotes(cx))
             .children(self.render_rdp(cx))
+            .children(self.render_tools(cx))
             .when(matches!(self.overlay, Overlay::RemoteSwitcher), |el| {
                 el.child(self.render_remote_switcher(cx))
             })
@@ -2040,6 +2041,7 @@ fn main() {
                         scancode::HostLayout::detect(),
                     );
                     state.rdp = rdp::RdpProvider::load();
+                    state.load_bindings();
                     state.restore_workspace(remotes_loaded);
                     cx.on_app_quit(|s, _| {
                         s.save_workspace();

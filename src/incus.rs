@@ -283,6 +283,52 @@ pub struct VmDetails {
     pub addresses: Vec<(String, String)>,
 }
 
+/// Guest addresses are untrusted. Only offer literal, unicast addresses that
+/// can be used without a host-local scope identifier.
+fn guest_addresses(state: &Value) -> Vec<(String, String)> {
+    use std::net::IpAddr;
+    let mut choices = std::collections::BTreeMap::new();
+    for (iface, net) in state["network"].as_object().into_iter().flatten() {
+        if iface == "lo" || net["state"] == "down" || iface.chars().any(char::is_control) {
+            continue;
+        }
+        for address in net["addresses"].as_array().into_iter().flatten() {
+            let Some(mut ip) = address["address"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+            else {
+                continue;
+            };
+            ip = ip.to_canonical();
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || match ip {
+                    IpAddr::V4(v) => v.is_link_local() || v.is_broadcast(),
+                    IpAddr::V6(v) => v.is_unicast_link_local(),
+                }
+            {
+                continue;
+            }
+            choices.entry(ip).or_insert_with(|| iface.clone());
+        }
+    }
+    choices
+        .into_iter()
+        .map(|(ip, iface)| (iface, ip.to_string()))
+        .collect()
+}
+
+pub async fn rdp_addresses(remote: &Remote, id: &VmId) -> Result<Vec<(String, String)>, String> {
+    let path = format!(
+        "/1.0/instances/{}/state?project={}",
+        encode(&id.name),
+        encode(&id.project)
+    );
+    let state = request(remote, "GET", &path, None).await?;
+    Ok(guest_addresses(&state["metadata"]))
+}
+
 pub async fn details(remote: &Remote, id: &VmId) -> Result<VmDetails, String> {
     let (name, project) = (encode(id.name.as_ref()), encode(id.project.as_ref()));
     let instance = request(
@@ -811,4 +857,19 @@ mod tests {
 
         assert!(parse_instance_event("not json at all").is_none());
     }
+}
+
+#[test]
+fn rdp_candidates_reject_non_targets_and_deduplicate_ips() {
+    let data = serde_json::json!({"network":{
+        "lo":{"addresses":[{"address":"192.0.2.99"}]},
+        "down":{"state":"down","addresses":[{"address":"192.0.2.10"}]},
+        "eth0":{"addresses":[{"address":"invalid"},{"address":"0.0.0.0"},{"address":"169.254.0.2"},{"address":"::1"},{"address":"fe80::2"},{"address":"224.0.1.2"},{"address":"::ffff:127.0.0.1"},{"address":"192.0.2.2"},{"address":"2001:db8::2"}]},
+        "eth1":{"addresses":[{"address":"::ffff:192.0.2.2"}]}
+    }});
+    let choices = guest_addresses(&data);
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0].1, "192.0.2.2");
+    assert_eq!(choices[1].1, "2001:db8::2");
+    assert!(guest_addresses(&Value::Null).is_empty());
 }

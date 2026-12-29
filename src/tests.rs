@@ -15,7 +15,7 @@ fn resource(name: &str) -> Resource {
     }
 }
 
-fn manager(window: &mut Window, cx: &mut Context<Workspace>) -> Workspace {
+pub(super) fn manager(window: &mut Window, cx: &mut Context<Workspace>) -> Workspace {
     let mut state = Workspace::new(
         cx,
         "mock".into(),
@@ -1946,6 +1946,209 @@ fn dual_layout_may_arrive_after_the_frame_and_expires_on_size_change(cx: &mut Te
             s.apply_rdp_event(1, Frame(desktop_frame(1920)), w, cx);
             s.apply_rdp_event(1, Frame(full), w, cx);
             assert!(!s.tabs[0].dual_ready());
+        })
+    });
+}
+
+#[gpui::test]
+fn settings_capture_stays_local_and_saved_actions_follow_the_new_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut inputs) = session::ConsoleHandle::channel();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(dir.path().join("rdp.json")));
+            s.attach_console(1, resource("demo"), handle);
+            s.tabs[0].frame = Some(desktop_frame(1920));
+            cx.notify();
+        })
+    });
+    let click = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+        let pos = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+            .center();
+        cx.simulate_click(pos, Default::default());
+        cx.run_until_parked();
+    };
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-i");
+    assert!(cx.debug_bounds("tools-panel").is_some());
+    click(cx, "tools-keys");
+    click(cx, "binding-0");
+    cx.simulate_keystrokes("cmd-v k cmd-shift-k");
+    click(cx, "keys-save");
+    assert!(inputs.try_recv().is_err());
+    assert!(dir.path().join("shortcuts.json").exists());
+    cx.simulate_keystrokes("cmd-n");
+    assert!(cx.debug_bounds("rdp-connect").is_none());
+    cx.simulate_keystrokes("cmd-shift-k");
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    cx.simulate_keystrokes("escape cmd-,");
+    click(cx, "keys-reset");
+    click(cx, "keys-save");
+    cx.simulate_keystrokes("cmd-n");
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    assert!(inputs.try_recv().is_err());
+}
+
+#[gpui::test]
+fn vm_menu_offers_rdp_without_starting_a_console(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.incus.vms[0].state = incus::Status::Running;
+            s.regroup();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let pos = cx
+        .debug_bounds("vm-incus-4:mock-4:testdemo")
+        .unwrap()
+        .center();
+    cx.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let menu = cx.debug_bounds("menu-rdp").unwrap().center();
+    cx.simulate_click(menu, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert!(s.tabs.is_empty() && s.connecting.is_empty());
+    });
+    cx.simulate_keystrokes("escape");
+}
+
+#[gpui::test]
+fn all_servers_use_distinct_vm_keys_and_scope_the_palette(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let second: SharedString = "lab".into();
+            let remote = Arc::new(Remote::Local("/nonexistent-inm-test-socket".into()));
+            s.inventory.all = true;
+            s.inventory
+                .others
+                .insert(second.clone(), Ok((remote, s.incus.vms.clone())));
+            s.inventory
+                .others
+                .insert("offline".into(), Err("offline".into()));
+            s.regroup();
+            assert_eq!(s.incus.grouped.len(), 2);
+            s.open_palette(w, cx);
+            let hits = s.palette_matches();
+            assert_eq!(hits.len(), 2);
+            assert_ne!(hits[0].id.element_id("vm"), hits[1].id.element_id("vm"));
+            s.overlay.palette_mut().unwrap().query = "lab".into();
+            let hits = s.palette_matches();
+            assert_eq!(hits.len(), 1);
+            assert!(matches!(&hits[0].id,Resource::Incus{remote,..} if remote==&second));
+            s.close_palette(w, cx);
+            s.filter = "lab".into();
+            s.regroup();
+            assert_eq!(s.incus.grouped.len(), 1);
+            assert!(s.incus.grouped[0].remote == second);
+            s.show_inventory(false, cx);
+            assert!(s.incus.grouped.is_empty());
+            assert!(!s.select_vm_source(&second, &id("demo"), w, cx));
+        })
+    });
+}
+
+#[test]
+fn diagnostics_bound_history_and_never_include_credentials() {
+    let mut log = diagnostics::History::default();
+    let profile = rdp::Profile::new(None, "internal", "private-login", "secret-name", "").unwrap();
+    let desktop = Resource::Rdp(Arc::new(profile));
+    for serial in 1..=70 {
+        log.log(serial, &desktop, "已连接");
+    }
+    assert_eq!(log.recent().count(), 64);
+    assert_eq!(log.recent().next().unwrap().serial, 70);
+    assert_eq!(log.recent().last().unwrap().serial, 7);
+    assert!(
+        log.recent()
+            .all(|e| e.protocol == "RDP" && e.text == "已连接")
+    );
+}
+
+#[gpui::test]
+fn palette_keeps_the_same_target_or_requires_reselection(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let mut original = s.incus.vms[0].clone();
+            original.state = incus::Status::Running;
+            s.set_vms(vec![original.clone()]);
+            s.open_palette(w, cx);
+            let other = Vm {
+                id: id("alpha"),
+                ..original.clone()
+            };
+            s.set_vms(vec![other.clone(), original]);
+            assert!(s.overlay.palette().unwrap().selected.as_ref() == Some(&resource("demo")));
+            s.set_vms(vec![other]);
+            s.handle_palette_key(&gpui::Keystroke::parse("enter").unwrap(), w, cx);
+            assert!(
+                s.overlay.palette().is_some(),
+                "the other machine was never selected"
+            );
+            s.handle_palette_key(&gpui::Keystroke::parse("down").unwrap(), w, cx);
+            assert!(s.overlay.palette().unwrap().selected.as_ref() == Some(&resource("alpha")));
+        })
+    });
+}
+
+#[gpui::test]
+fn refreshed_remote_address_detaches_old_tabs_and_invalidates_inflight_lists(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.incus.remote = Ok(Arc::new(Remote::Local("original".into())));
+            let original = resource("demo");
+            s.attach_console(1, original.clone(), session::ConsoleHandle::channel().0);
+            let epoch = s.incus.remote_epoch;
+            let mut entries = s.incus.remotes.clone();
+            entries[0].default = false;
+            s.replace_remotes(entries.clone(), w, cx);
+            assert!(s.is_open(&original));
+            assert_eq!(s.incus.remote_epoch, epoch);
+            entries[0].address = "unix://relative-not-usable".into();
+            s.replace_remotes(entries, w, cx);
+            assert!(!s.is_open(&original));
+            assert_eq!(s.active_tab().unwrap().serial, 1);
+            assert!(s.incus.remote.is_err());
+            assert!(s.incus.vms.is_empty());
+            assert!(!s.apply_list(epoch, Ok(vec![])));
+        })
+    });
+}
+
+#[gpui::test]
+fn switching_tabs_does_not_emit_duplicate_audio_events(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            let frame = desktop_frame(32);
+            for (serial, name) in [(1, "one"), (2, "two")] {
+                s.attach_console(serial, resource(name), session::ConsoleHandle::channel().0);
+                s.tabs
+                    .iter_mut()
+                    .find(|t| t.serial == serial)
+                    .unwrap()
+                    .frame = Some(frame.clone());
+            }
+            assert!(s.record_audio_changes());
+            assert_eq!(s.history.recent().count(), 2);
+            s.set_active(Some(resource("two")));
+            assert!(!s.record_audio_changes());
+            s.tabs[0].handle.audio.reset(audio::AudioStatus::Idle);
+            assert!(!s.record_audio_changes());
+            assert_eq!(s.history.recent().count(), 3);
+            assert_eq!(s.history.recent().next().unwrap().serial, 1);
         })
     });
 }

@@ -26,7 +26,10 @@ impl Workspace {
         };
         let (id, position, power_menu_open) = (id.clone(), *position, *power_menu_open);
         let vm = self.incus.vms.iter().find(|v| v.id == id)?.clone();
-        let busy = self.incus.changing.contains(&id);
+        let busy = self
+            .incus
+            .changing
+            .contains(&(self.incus.current_remote.clone(), id.clone()));
         let running = vm.running();
 
         // `closes_power_menu` is set for every top-level item except "电源"
@@ -39,6 +42,7 @@ impl Workspace {
                     action: MenuAction<Self>| {
             div()
                 .id(SharedString::from(format!("menu-{key}")))
+                .debug_selector(move || format!("menu-{key}"))
                 .px_3()
                 .py_1()
                 .text_sm()
@@ -70,6 +74,7 @@ impl Workspace {
         };
 
         let id_console = id.clone();
+        let id_rdp = id.clone();
         let id_details = id.clone();
         let id_rename = id.clone();
         let id_start = id.clone();
@@ -79,20 +84,20 @@ impl Workspace {
         // Keep the menu on screen: anchored at the pointer it would otherwise
         // hang off the bottom for rows near the end of a long sidebar, leaving
         // its last items clipped and unclickable.
-        const MENU_SIZE: (f32, f32) = (170.0, 116.0);
-        // Rows are text_sm + px_3/py_1; four of them plus one divider add up
+        const MENU_SIZE: (f32, f32) = (186.0, 178.0);
+        // Rows are text_sm + px_3/py_1; five of them plus one divider add up
         // to MENU_SIZE.1 above, so this is that same per-row figure.
-        const ROW_HEIGHT: f32 = 28.0;
-        const SUBMENU_SIZE: (f32, f32) = (110.0, 92.0);
+        const ROW_HEIGHT: f32 = 32.0;
+        const SUBMENU_SIZE: (f32, f32) = (110.0, 108.0);
 
         let viewport = window.viewport_size();
         let left = f32::from(position.x).min((f32::from(viewport.width) - MENU_SIZE.0).max(0.0));
         let top = f32::from(position.y).min((f32::from(viewport.height) - MENU_SIZE.1).max(0.0));
 
-        // "电源" is the second row, right below "打开控制台", so its flyout
+        // "电源" is the third row, below the two console actions, so its flyout
         // hangs off that row rather than the menu's top edge. It opens to
         // whichever side still fits, mirroring the edge-avoidance above.
-        let power_row_top = top + ROW_HEIGHT;
+        let power_row_top = top + 2. * ROW_HEIGHT;
         let submenu_left = if left + MENU_SIZE.0 + SUBMENU_SIZE.0 <= f32::from(viewport.width) {
             left + MENU_SIZE.0
         } else {
@@ -164,6 +169,15 @@ impl Workspace {
                                     Box::new(move |state, window, cx| {
                                         state.overlay = Overlay::None;
                                         state.open_or_focus(id_console.clone(), window, cx);
+                                    }),
+                                ))
+                                .child(item(
+                                    "通过 RDP 连接…".into(),
+                                    "rdp",
+                                    running && !busy,
+                                    true,
+                                    Box::new(move |state, window, cx| {
+                                        state.open_vm_rdp(id_rdp.clone(), window, cx);
                                     }),
                                 ))
                                 .child(
@@ -491,10 +505,8 @@ impl Workspace {
     pub(crate) fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.palette_matches();
         let palette = self.overlay.palette();
-        let selected = palette
-            .and_then(|p| p.selected.as_ref())
-            .and_then(|id| matches.iter().position(|vm| &vm.id == id))
-            .unwrap_or(0);
+        let selected = palette.and_then(|p| p.position(&matches));
+        let missing = palette.is_some_and(|p| p.selected.is_some()) && selected.is_none();
         let query = palette.map(|p| p.query.clone()).unwrap_or_default();
 
         div()
@@ -554,11 +566,11 @@ impl Workspace {
                                 div()
                                     .text_xs()
                                     .text_color(theme::faint())
-                                    .child("⌃P/⌃N 选择 · ⏎ 打开"),
+                                    .child(if missing {"列表已变更，请重新选择"}else{"⌃P/⌃N 选择 · ⏎ 打开"}),
                             ),
                     )
                     .children(matches.into_iter().enumerate().map(|(i, vm)| {
-                        let is_selected = i == selected;
+                        let is_selected = Some(i) == selected;
                         let running = vm.available();
 
                         div()
@@ -645,9 +657,30 @@ impl Workspace {
                                 cx.listener(|state, _, window, cx| state.open_remotes(window, cx)),
                             ),
                     )
+                    .child(
+                        div()
+                            .id("all-remotes")
+                            .debug_selector(|| "all-remotes".into())
+                            .px_3()
+                            .py_1p5()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(if self.inventory.all {
+                                theme::accent()
+                            } else {
+                                theme::text()
+                            })
+                            .hover(|s| s.bg(theme::hover()))
+                            .child("全部远端")
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.dismiss_overlay(w);
+                                s.show_inventory(true, cx);
+                                s.refresh(w, cx);
+                            })),
+                    )
                     .children(self.incus.remotes.iter().map(|entry| {
                         let name = SharedString::from(entry.name.clone());
-                        let is_current = name == self.incus.current_remote;
+                        let is_current = !self.inventory.all && name == self.incus.current_remote;
                         let name_for_click = name.clone();
                         div()
                             .id(SharedString::from(format!("remote-{name}")))

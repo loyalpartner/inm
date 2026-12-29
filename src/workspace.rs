@@ -267,10 +267,8 @@ impl Workspace {
         let id = tab.id.clone();
         let target = if remote == &self.incus.current_remote {
             self.incus.remote.clone()
-        } else if self.endpoint(remote).is_some() {
-            crate::incus_remote::resolve(remote)
         } else {
-            Err("远端已移除，请关闭此标签".into())
+            self.configured_remote(remote)
         };
         match target {
             Ok(remote) => {

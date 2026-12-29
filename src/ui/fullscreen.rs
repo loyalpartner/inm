@@ -34,14 +34,6 @@ fn action(
     button(id).child(title.into())
 }
 
-pub(crate) fn fullscreen_shortcut(key: &gpui::Keystroke) -> bool {
-    key.modifiers.platform
-        && key.modifiers.control
-        && !key.modifiers.shift
-        && !key.modifiers.alt
-        && key.key.eq_ignore_ascii_case("f")
-}
-
 fn button(id: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     div()
@@ -445,6 +437,16 @@ impl Workspace {
                                 },
                             )
                     })
+                    .when(
+                        width >= px(if tab.dual_ready() { 1030. } else { 880. }),
+                        |bar| {
+                            bar.child(
+                                action("fullscreen-tools", "诊断").on_click(
+                                    cx.listener(|s, _, w, cx| s.open_tools(false, w, cx)),
+                                ),
+                            )
+                        },
+                    )
                     .child(divider())
                     .child(
                         action("fullscreen-exit", "退出全屏")

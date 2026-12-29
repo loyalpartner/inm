@@ -18,7 +18,7 @@ switching back is instant.
 ## Features
 
 - **Project tree** — every VM across every Incus project, live status, search
-  (`⌘F`). The list follows the daemon's own event stream, so a machine
+  (`⌘F`). The active list follows the daemon's own event stream, so a machine
   someone else creates, starts or stops shows up as it happens rather than on
   the next poll.
 - **Tab groups** — tabs are grouped by project the way Chrome groups tabs, with
@@ -41,7 +41,26 @@ switching back is instant.
 - **Session mute** — click **静音** or **开启声音** to control the current
   SPICE or audio-enabled RDP session. Other tabs keep their own settings
   and can play in the background. Neither protocol requests a microphone.
-- **Quick open** — `⌘P` to search the current Incus inventory and saved RDP connections.
+- **All servers** — in the Incus selector choose **全部远端** to browse VMs
+  grouped by server and project. The current server has live events, while
+  the others refresh every minute or on `⌘R`. Selecting one server returns
+  to single-server mode. The CLI default stays unchanged.
+- **Quick open** — `⌘P` searches the visible inventory and saved RDP connections.
+- **RDP from Incus** — right-click a running VM and select **通过 RDP 连接…**.
+  inm fills in a single usable address or lets you choose a NIC. If the agent
+  reports no usable address, enter a hostname or IP manually. Your computer
+  must be able to reach the guest directly. The VM must accept RDP connections.
+  Changing the selected address clears the entered password.
+- **Session diagnostics** — click **诊断** or press `⌘I` to see frame rate,
+  resolution, sound and recent connection events. RDP network readings depend
+  on the server. A dash indicates missing data. The last 64 events are kept
+  in memory per window. They contain session numbers, protocol and status only.
+- **Custom shortcuts** — press `⌘,` or select **快捷键** in diagnostics. Click a
+  binding, press a combination, then choose **保存快捷键**. Press Escape to
+  cancel capture. Use **恢复默认** and save to restore the defaults. The 11
+  configurable commands require Command (Super on Linux) and a letter. Tab
+  numbers and clipboard commands remain reserved. Overrides are stored in
+  `shortcuts.json` beside `rdp.json`. The shortcuts below are the defaults.
 - **Fullscreen** — click **全屏** or press `⌃⌘F` in a console. Move the
   pointer to the top center or press `⌘B` to show the floating toolbar.
   Switch sessions, take screenshots, send Ctrl+Alt+Del, or exit fullscreen
