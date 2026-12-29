@@ -1,3 +1,4 @@
+mod audio;
 mod incus;
 mod incus_remote;
 mod input_source;
@@ -175,6 +176,8 @@ struct ConsoleTab {
     frame: Option<Arc<RenderImage>>,
     challenge: Option<rdp_session::Challenge>,
     rdp: Option<rdp_session::Control>,
+    monitor: ui::MonitorView,
+    dual_confirmed: bool,
     fullscreen_size: Option<rdp_session::Desktop>,
     hidpi: bool,
     restored: bool,
@@ -310,6 +313,7 @@ struct ConsoleLayout {
     bounds: Bounds<gpui::Pixels>,
     serial: u64,
     frame_size: Option<(u32, u32)>,
+    monitor: ui::MonitorView,
 }
 
 fn guest_position(
@@ -759,6 +763,11 @@ impl Workspace {
         self.wanted = None;
         if self.active != id {
             self.release_input();
+            if let Some(tab) = self.active_tab_mut()
+                && tab.monitor.detached()
+            {
+                tab.monitor = ui::MonitorView::Both;
+            }
         }
         let previous = self.active_tab().map(|tab| tab.serial);
         self.reveal_tab = true;
@@ -1010,6 +1019,8 @@ impl Workspace {
                 .unwrap();
             tab.challenge = None;
             tab.rdp = None;
+            tab.monitor = Default::default();
+            tab.dual_confirmed = false;
             tab.quality = Default::default();
             tab.reconnecting = None;
             tab.disconnected = Some(reason);
@@ -1131,6 +1142,8 @@ impl Workspace {
             frame: None,
             challenge: None,
             rdp: None,
+            monitor: Default::default(),
+            dual_confirmed: false,
             fullscreen_size: None,
             hidpi: false,
             restored: false,
@@ -1410,10 +1423,13 @@ impl Workspace {
         let Some(layout) = self.console_layout.get() else {
             return false;
         };
-        if layout.serial != tab.serial || layout.frame_size != Some(size) {
+        if layout.serial != tab.serial
+            || layout.frame_size != Some(size)
+            || layout.monitor != tab.monitor
+        {
             return false;
         }
-        let Some((x, y)) = guest_position(layout.bounds, size, position) else {
+        let Some((x, y)) = layout.monitor.position(layout.bounds, size, position) else {
             return false;
         };
         tab.handle.send_input(InputEvent::MouseMotion { x, y });
@@ -2034,6 +2050,7 @@ fn main() {
                     state.refresh(window, cx);
                     state.start_event_listener(window, cx);
                     state.start_refresh_watchdog(window, cx);
+                    state.watch_audio(cx);
                     // Everything typed in this window is meant literally, not
                     // composed by an IME — see `input_source`.
                     cx.on_blur(&state.console_focus, window, |state, _, _| {

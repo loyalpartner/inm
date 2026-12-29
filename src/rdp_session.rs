@@ -1,11 +1,12 @@
 //! One IronRDP client per tab. No subprocess, Incus tunnel or credential file.
+mod audio;
 mod display;
 mod input;
 mod quality;
 mod recovery;
 mod surface;
 
-pub use display::{Desktop, Display, desktop};
+pub use display::{DUAL_DESKTOP, Desktop, Display, desktop};
 pub use quality::Quality;
 
 use display::Resizes;
@@ -56,6 +57,7 @@ pub enum EventNotice {
     Wake,
     Certificate(Challenge),
     ResizeFallback,
+    DualMonitor(bool),
 }
 
 pub struct Connection {
@@ -100,9 +102,17 @@ fn validate(
     })
 }
 
-fn client_options(initial: Desktop) -> ConfigBuilder {
+fn client_options(
+    initial: Desktop,
+    profile: &Profile,
+    monitor: &crate::audio::Monitor,
+) -> ConfigBuilder {
     use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
-    ConfigBuilder::new()
+    let mut builder = audio::configure(monitor, profile.audio);
+    if profile.dual_monitor {
+        builder = builder.with_monitor_layout(display::dual_layout());
+    }
+    builder
         .with_client_name("inm")
         .with_connection_type(ironrdp_pdu::gcc::ConnectionType::Autodetect)
         .with_client_build(1)
@@ -134,6 +144,11 @@ pub fn connect(
     initial: Desktop,
 ) -> Result<Connection, String> {
     let target = Target::parse(&profile.address)?;
+    let initial = if profile.dual_monitor {
+        DUAL_DESKTOP
+    } else {
+        initial
+    };
     let endpoint_address = target.endpoint();
     let (requests, notices) = mpsc::unbounded();
     let events = requests.clone();
@@ -147,7 +162,7 @@ pub fn connect(
     // calls us only if ordinary chain / hostname verification failed.
     let trust = Arc::new(std::sync::Mutex::new(recovery::Trust::default()));
     let verifier = trust.clone();
-    let mut builder = client_options(initial)
+    let mut builder = client_options(initial, profile, &handle.audio)
         .with_destination(destination)
         .with_password(std::mem::take(&mut *password))
         .with_certificate_validation_callback(Arc::new(move |der, endpoint, reason| {
@@ -181,6 +196,11 @@ pub fn connect(
     let input = client.input_sender();
     let clipboard = crate::rdp_clipboard::Clipboard::new(input.clone());
     let client = client.with_cliprdr_backend_factory(Box::new(clipboard.clone()));
+    let mut resizes = Resizes::new(initial, sizes);
+    if profile.dual_monitor {
+        // A single-monitor resize would silently replace the GCC layout.
+        resizes.disable();
+    }
     let session = Session {
         endpoint: endpoint_address,
         trust,
@@ -188,7 +208,7 @@ pub fn connect(
         inputs,
         input,
         budget: handle.budget.clone(),
-        resizes: Resizes::new(initial, sizes),
+        resizes,
         last_resume: None,
         link: Link::new(Phase::Connecting),
     };
@@ -208,7 +228,7 @@ pub fn connect(
         handle,
         notices,
         control: Control {
-            resize: Some(resize),
+            resize: (!profile.dual_monitor).then_some(resize),
             clipboard,
         },
     })
@@ -315,6 +335,12 @@ impl Session {
 
     async fn handle_output(&mut self, event: RdpOutputEvent) -> Result<(), &'static str> {
         match event {
+            RdpOutputEvent::MonitorLayout(monitors) => {
+                self.notify(EventNotice::DualMonitor(display::matches_dual(&monitors)))?;
+            }
+            RdpOutputEvent::MonitorLayoutRejected => {
+                self.notify(EventNotice::DualMonitor(false))?
+            }
             RdpOutputEvent::KeyboardIndicators(flags) => {
                 self.link.indicators =
                     Some(SynchronizeFlags::from_bits_truncate(flags.bits() as u8));
@@ -523,7 +549,8 @@ mod tests {
 
     #[test]
     fn rdp_keeps_the_pointer_out_of_desktop_frames() {
-        let config = client_options((1280, 800))
+        let profile = Profile::new(None, "localhost", "fixture", "", "").unwrap();
+        let config = client_options((1280, 800), &profile, &Default::default())
             .with_destination(Destination::from_parts("localhost", 3389))
             .with_username("fixture")
             .with_password("fixture")
@@ -533,8 +560,58 @@ mod tests {
             config.connector().connection_type,
             ironrdp_pdu::gcc::ConnectionType::Autodetect
         );
+        assert_eq!(
+            config.connector().audio_playback_mode(),
+            ironrdp_connector::AudioPlaybackMode::Disabled
+        );
+        assert!(!config.connector().enable_audio_capture);
+        assert!(!config.channels().rdpdr.enabled);
+        assert!(config.connector().monitor_layout.is_none());
         assert!(config.connector().enable_server_pointer);
         assert!(!config.connector().pointer_software_rendering);
+    }
+
+    #[test]
+    fn dual_desktop_and_output_audio_are_opt_in() {
+        let mut profile = Profile::new(None, "localhost", "fixture", "", "").unwrap();
+        profile.audio = true;
+        profile.dual_monitor = true;
+        let config = client_options(DUAL_DESKTOP, &profile, &Default::default())
+            .with_destination(Destination::from_parts("localhost", 3389))
+            .with_username("fixture")
+            .with_password("fixture")
+            .build()
+            .unwrap();
+        let channels = config.channels();
+        assert!(channels.rdpdr.enabled);
+        assert!(!channels.rdpdr_dvc);
+        assert!(channels.rdpdr.drives.is_empty());
+        assert!(!channels.rdpdr.ports && !channels.rdpdr.printers);
+        let config = config.connector();
+        assert_eq!(
+            config.audio_playback_mode(),
+            ironrdp_connector::AudioPlaybackMode::Client
+        );
+        assert!(!config.enable_audio_capture);
+        let mut monitors = config.monitor_layout.clone().unwrap().monitors;
+        assert_eq!(monitors[0].right, 1919);
+        assert_eq!(monitors[1].left, 1920);
+        assert_eq!(monitors[1].right, 3839);
+        assert!(!display::matches_dual(&monitors[..1]));
+        monitors.reverse();
+        assert!(display::matches_dual(&monitors));
+        monitors[0].top = 1;
+        assert!(!display::matches_dual(&monitors));
+    }
+
+    async fn read_tpkt(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
+        let mut header = [0; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 3);
+        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let mut payload = vec![0; len - header.len()];
+        stream.read_exact(&mut payload).await.unwrap();
+        payload
     }
 
     async fn local_client() -> (Connection, tokio::net::TcpStream) {
@@ -549,11 +626,7 @@ mod tests {
         .unwrap();
         let conn = connect(&profile, Zeroizing::new("fixture".to_owned()), (1280, 800)).unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
-        let mut header = [0u8; 4];
-        peer.read_exact(&mut header).await.unwrap();
-        assert_eq!(header[0], 3);
-        let mut request = vec![0; usize::from(u16::from_be_bytes([header[2], header[3]])) - 4];
-        peer.read_exact(&mut request).await.unwrap();
+        let request = read_tpkt(&mut peer).await;
         let protocols = u32::from_le_bytes(request[request.len() - 4..].try_into().unwrap());
         assert_eq!(protocols & 1, 0, "legacy TLS login advertised");
         assert_ne!(protocols & 2, 0, "CredSSP missing");
@@ -572,9 +645,7 @@ mod tests {
         .unwrap();
     }
 
-    // This fixture ends at TLS. No Windows server or real credentials.
-    #[tokio::test]
-    async fn self_signed_certificate_requires_a_fresh_decision_for_each_connection() {
+    fn local_tls() -> (tokio_rustls::TlsAcceptor, Vec<u8>) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -585,7 +656,73 @@ mod tests {
         .with_no_client_auth()
         .with_single_cert(vec![cert.cert.der().clone()], key.into())
         .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        (
+            tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+            cert.cert.der().to_vec(),
+        )
+    }
+
+    // Inspect the actual MCS Connect Initial on loopback. Only this fixture
+    // selects TLS without NLA so it can stop before any Windows logon.
+    #[tokio::test]
+    async fn windows_audio_advertises_both_static_channels_only_when_requested() {
+        let (acceptor, leaf) = local_tls();
+        for audio in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut profile = Profile::new(None, &addr.to_string(), "fixture", "", "").unwrap();
+            profile.audio = audio;
+            let expected = leaf.clone();
+            let config = client_options((1280, 800), &profile, &Default::default())
+                .with_destination(Destination::from_parts("127.0.0.1", addr.port()))
+                .with_credssp(false)
+                .with_tls(true)
+                .with_username("fixture")
+                .with_password("fixture")
+                .with_certificate_validation_callback(Arc::new(move |der, _, _| der == expected))
+                .build()
+                .unwrap();
+            let (tx, _rx) = output_channel(16);
+            let client = RdpClient::new(config, tx);
+            let server = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                read_tpkt(&mut peer).await;
+                peer.write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 1, 0, 0, 0])
+                    .await
+                    .unwrap();
+                let mut tls = acceptor.accept(peer).await.unwrap();
+                let data = read_tpkt(&mut tls).await;
+                assert_eq!(&data[..3], &[2, 0xf0, 0x80]);
+                let mcs =
+                    ironrdp_core::decode::<ironrdp_pdu::mcs::ConnectInitial>(&data[3..]).unwrap();
+                let network = mcs
+                    .conference_create_request
+                    .into_gcc_blocks()
+                    .network
+                    .unwrap();
+                for name in ["rdpsnd", "rdpdr"] {
+                    assert_eq!(
+                        network
+                            .channels
+                            .iter()
+                            .filter(|c| c.name.as_str() == Some(name))
+                            .count(),
+                        usize::from(audio),
+                        "{name}"
+                    );
+                }
+            };
+            tokio::select! {
+                result=timeout(Duration::from_secs(10),server)=>result.unwrap(),
+                _=client.run()=>panic!("connection ended before channel negotiation"),
+            }
+        }
+    }
+
+    // This fixture ends at TLS. No Windows server or real credentials.
+    #[tokio::test]
+    async fn self_signed_certificate_requires_a_fresh_decision_for_each_connection() {
+        let (acceptor, _) = local_tls();
         for allow in [true, false] {
             timeout(Duration::from_secs(12), async {
                 let (mut conn, mut peer) = local_client().await;

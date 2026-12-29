@@ -10,10 +10,12 @@ mod chrome;
 mod clipboard;
 mod console;
 mod fullscreen;
+mod monitors;
 mod overlays;
 mod rdp;
 mod remotes;
 pub(crate) use fullscreen::{Fullscreen, FullscreenMenu, fullscreen_shortcut};
+pub(crate) use monitors::MonitorView;
 pub(crate) use rdp::{RdpDialog, RdpSection};
 pub(crate) use remotes::RemoteManager;
 

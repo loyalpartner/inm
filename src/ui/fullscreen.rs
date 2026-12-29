@@ -357,7 +357,9 @@ impl Workspace {
                     .when(ready && width >= px(450.), |bar| {
                         let (width, height) = tab.frame_size().unwrap();
                         let label = format!("{width} × {height}");
-                        if tab.can_resize() {
+                        if tab.dual_ready() {
+                            bar.child(self.monitor_controls(tab, cx))
+                        } else if tab.can_resize() {
                             bar.child(
                                 action("fullscreen-size", format!("{label}  ▾"))
                                     .text_color(theme::dim())
@@ -369,18 +371,37 @@ impl Workspace {
                             bar.child(div().text_xs().px_2().text_color(theme::dim()).child(label))
                         }
                     })
-                    .when(ready && tab.rdp.is_some() && width >= px(940.), |bar| {
-                        // Keep click targets stationary as readings change.
-                        bar.child(
-                            div()
-                                .w(px(244.))
-                                .truncate()
-                                .text_center()
-                                .text_xs()
-                                .px_2()
-                                .text_color(theme::dim())
-                                .child(tab.quality.label()),
+                    .when(
+                        ready
+                            && tab.rdp.is_some()
+                            && width >= px(if tab.dual_ready() { 1160. } else { 1000. }),
+                        |bar| {
+                            // Keep click targets stationary as readings change.
+                            bar.child(
+                                div()
+                                    .w(px(244.))
+                                    .truncate()
+                                    .text_center()
+                                    .text_xs()
+                                    .px_2()
+                                    .text_color(theme::dim())
+                                    .child(tab.quality.label()),
+                            )
+                        },
+                    )
+                    .when(ready && width >= px(380.), |bar| {
+                        bar.when(
+                            width >= px(if tab.dual_ready() { 1260. } else { 1100. }),
+                            |bar| {
+                                bar.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::dim())
+                                        .child(tab.handle.audio.status().label()),
+                                )
+                            },
                         )
+                        .child(self.audio_button(tab, cx))
                     })
                     .when(ready && width >= px(240.), |bar| {
                         bar.child(divider())
@@ -400,23 +421,29 @@ impl Workspace {
                                     },
                                 )),
                             )
-                            .when(width >= px(600.), |bar| {
-                                bar.child(action("fullscreen-save", "另存为…").on_click(
-                                    cx.listener(|s, _, w, cx| {
-                                        s.dismiss_overlay(w);
-                                        s.screenshot(Screenshot::Save, w, cx)
-                                    }),
-                                ))
-                            })
-                            .when(width >= px(350.), |bar| {
-                                bar.child(action("fullscreen-cad", "Ctrl+Alt+Del").on_click(
-                                    cx.listener(|s, _, w, cx| {
-                                        s.dismiss_overlay(w);
-                                        s.send_ctrl_alt_del();
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
+                            .when(
+                                width >= px(if tab.dual_ready() { 830. } else { 650. }),
+                                |bar| {
+                                    bar.child(action("fullscreen-save", "另存为…").on_click(
+                                        cx.listener(|s, _, w, cx| {
+                                            s.dismiss_overlay(w);
+                                            s.screenshot(Screenshot::Save, w, cx)
+                                        }),
+                                    ))
+                                },
+                            )
+                            .when(
+                                width >= px(if tab.dual_ready() { 640. } else { 400. }),
+                                |bar| {
+                                    bar.child(action("fullscreen-cad", "Ctrl+Alt+Del").on_click(
+                                        cx.listener(|s, _, w, cx| {
+                                            s.dismiss_overlay(w);
+                                            s.send_ctrl_alt_del();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                },
+                            )
                     })
                     .child(divider())
                     .child(

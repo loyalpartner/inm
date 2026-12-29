@@ -132,6 +132,7 @@ impl FrameBudget {
 }
 
 pub struct ConsoleHandle {
+    pub audio: crate::audio::Monitor,
     pub(crate) input: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     pub(crate) budget: FrameBudget,
     /// Live pointer mode, so the UI can tell absolute from relative.
@@ -146,6 +147,7 @@ impl ConsoleHandle {
         (
             Self {
                 input,
+                audio: Default::default(),
                 budget: FrameBudget::new(),
                 mouse_mode: Arc::new(AtomicI32::new(MOUSE_MODE_CLIENT)),
                 _proxy: None,

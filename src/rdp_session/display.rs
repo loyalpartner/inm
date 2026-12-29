@@ -4,6 +4,37 @@ use tokio::sync::watch;
 use tokio::time::{Duration, Instant, sleep_until};
 pub type Desktop = (u16, u16);
 
+pub const DUAL_DESKTOP: Desktop = (3840, 1080);
+
+pub(super) fn dual_layout() -> ironrdp_pdu::gcc::ClientMonitorData {
+    use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
+    // GCC coordinates include the last pixel. Windows places (0,0) on the primary.
+    let width = i32::from(DUAL_DESKTOP.0 / 2);
+    let bottom = i32::from(DUAL_DESKTOP.1) - 1;
+    ClientMonitorData {
+        monitors: vec![
+            Monitor {
+                left: 0,
+                top: 0,
+                right: width - 1,
+                bottom,
+                flags: MonitorFlags::PRIMARY,
+            },
+            Monitor {
+                left: width,
+                top: 0,
+                right: 2 * width - 1,
+                bottom,
+                flags: MonitorFlags::empty(),
+            },
+        ],
+    }
+}
+
+pub(super) fn matches_dual(monitors: &[ironrdp_pdu::gcc::Monitor]) -> bool {
+    monitors.len() == 2 && dual_layout().monitors.iter().all(|m| monitors.contains(m))
+}
+
 /// Use logical pixels for a readable desktop on Retina screens. Avoid
 /// negotiating transient zero-sized layouts and cap the full-frame allocation.
 pub fn desktop(size: gpui::Size<gpui::Pixels>) -> Option<Desktop> {

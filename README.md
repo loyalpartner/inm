@@ -33,6 +33,14 @@ switching back is instant.
   Click **连接** to sign in again. Temporary RDP sessions are skipped.
 - **Embedded console** — the guest screen is decoded by spice-gtk and painted
   directly into the window; mouse and keyboard are forwarded to the guest.
+- **Incus audio** — SPICE consoles start muted. Click **开启声音** in the
+  status bar or fullscreen toolbar to play on the local output device.
+  **无音频通道** means the console has no SPICE playback channel. Check the
+  VM's virtual sound card and SPICE audio configuration. If the channel
+  is present but idle, check the guest's selected output and volume.
+- **Session mute** — click **静音** or **开启声音** to control the current
+  SPICE or audio-enabled RDP session. Other tabs keep their own settings
+  and can play in the background. Neither protocol requests a microphone.
 - **Quick open** — `⌘P` to search the current Incus inventory and saved RDP connections.
 - **Fullscreen** — click **全屏** or press `⌃⌘F` in a console. Move the
   pointer to the top center or press `⌘B` to show the floating toolbar.
@@ -86,7 +94,26 @@ to the Windows host over the network. No Incus server or CLI is needed for RDP.
   reference to the credential. Temporary connections never store passwords.
 - Edit a saved profile with **编辑**. Changes take effect on the next connection.
   Removing a profile leaves its open tab intact.
-- The RDP desktop follows the visible console pane in logical pixels after
+- **声音 → 在本机播放** requests Windows audio on your local output device.
+  Playback defaults to **静音**. The client does not request microphone input.
+  A connected tab can keep playing in the background. Reconnect after changing
+  the setting. The status bar tracks the static RDPSND channel for each tab.
+  **等待音频协商** means Windows has not offered formats. **等待音频数据**
+  means a format was selected and no packets arrived recently. **正在接收音频**
+  indicates incoming data. **收到静音数据** indicates all-zero 16-bit PCM.
+  **远端音量为零** indicates that the session sent zero volume for both channels.
+  Check that Windows has selected **Remote Audio** in its output settings.
+- **显示器 → 双屏** requests two horizontal 1920 × 1080 Windows displays.
+  If Windows confirms the layout, use **总览**, **主屏**, **副屏** or **分窗**
+  in the status bar or fullscreen toolbar. The separate window opens on a
+  second local display when available. Closing it or switching tabs returns
+  to the overview. Screenshots include both displays. If Windows changes or
+  declines the layout, inm shows the full desktop. The dual display request
+  disables dynamic sizing for that connection.
+- Use **保存并连接** to keep these choices. Older inm versions may refuse
+  to load profiles with either option enabled. Disable both and save before
+  switching back to an older build.
+- By default, the RDP desktop follows the visible console pane in logical pixels after
   300 ms of idle time. On a server without working Display Control, IronRDP
   can reconnect once at the new size. Further changes scale the image locally.
 - On RDP servers with dynamic resizing, click the resolution in the fullscreen
@@ -137,7 +164,7 @@ to the Windows host over the network. No Incus server or CLI is needed for RDP.
   the saved profile. Cancelling keeps the tab and the last error. A new attempt
   reuses the tab position when the group stays the same.
 - Closing a tab disconnects the client. It does not request Windows logoff.
-  Audio, drive mapping and gateway connections are outside its scope.
+  Drive mapping and gateway connections are outside its scope.
 
 Profiles live in `$XDG_CONFIG_HOME/inm/rdp.json` when that variable is an
 absolute path. Otherwise the defaults are `~/Library/Application Support/inm/rdp.json`
@@ -211,11 +238,11 @@ from the sidebar or reuse an existing configuration.
 
 **macOS** (managing a remote Incus host — macOS has no local Incus daemon):
 
-- Homebrew, `brew install incus spice-gtk`
+- Homebrew, `brew install incus spice-gtk cmake`
 
 **Linux**:
 
-- `incus` and `spice-gtk` (Arch: `pacman -S incus spice-gtk`)
+- Install Incus, spice-gtk, CMake and ALSA development files (Arch: `pacman -S incus spice-gtk cmake alsa-lib`, Debian/Ubuntu: `libasound2-dev` for ALSA).
 - Arch: [`inm`](https://aur.archlinux.org/packages/inm) on the AUR
 
 ## Build

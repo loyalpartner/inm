@@ -18,6 +18,8 @@
 //! * Decoded frames leave that thread as owned pixel buffers; input events
 //!   enter it through a plain channel polled from the loop.
 
+mod audio;
+
 use crate::{incus::VmId, incus_remote::Remote, scancode::button_mask};
 use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
@@ -26,7 +28,8 @@ use image::Frame;
 use smallvec::smallvec;
 use spice_client_glib::prelude::*;
 use spice_client_glib::{
-    ChannelType, DisplayChannel, InputsChannel, MainChannel, Session, SurfaceFormat,
+    ChannelType, DisplayChannel, InputsChannel, MainChannel, PlaybackChannel, Session,
+    SurfaceFormat,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -315,6 +318,7 @@ fn primary_to_image(display: &DisplayChannel) -> Option<Arc<RenderImage>> {
 
 /// A request to create a session, handed to the shared GLib thread.
 struct SessionRequest {
+    audio: crate::audio::Monitor,
     socket: PathBuf,
     budget: FrameBudget,
     mouse_mode: Arc<AtomicI32>,
@@ -327,6 +331,14 @@ struct SessionRequest {
 /// Create one SPICE session. Must run *on* the GLib thread.
 fn build_session(req: SessionRequest) -> Result<(), String> {
     let session = Session::new();
+    session.set_enable_audio(true);
+    let playback = audio::Playback::new(req.audio);
+    let closing = playback.clone();
+    session.connect_channel_destroy(move |_, channel| {
+        if let Some(channel) = channel.downcast_ref::<PlaybackChannel>() {
+            closing.remove(channel);
+        }
+    });
     session.set_unix_path(Some(&req.socket.to_string_lossy()));
 
     let inputs_channel: Rc<RefCell<Option<InputsChannel>>> = Rc::new(RefCell::new(None));
@@ -347,6 +359,15 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
 
         session.connect_channel_new(move |_session, channel| {
             match ChannelType::try_from(channel.channel_type()) {
+                Ok(ChannelType::Record) => {} // Never request microphone capture.
+                Ok(ChannelType::Playback) => {
+                    if let Some(play) = channel.downcast_ref::<PlaybackChannel>() {
+                        playback.attach(play);
+                        if !ChannelExt::connect(channel) {
+                            playback.remove(play);
+                        }
+                    }
+                }
                 Ok(ChannelType::Display) => {
                     if let Ok(display) = channel.clone().downcast::<DisplayChannel>() {
                         // Just flag the surface as changed; converting it here
@@ -599,9 +620,11 @@ pub async fn start_console(
     let (ready_tx, ready_rx) = std_mpsc::channel();
     let mouse_mode = Arc::new(AtomicI32::new(MOUSE_MODE_SERVER));
     let budget = FrameBudget::new();
+    let audio = crate::audio::Monitor::spice();
 
     session_requests()
         .send(SessionRequest {
+            audio: audio.clone(),
             socket,
             budget: budget.clone(),
             mouse_mode: mouse_mode.clone(),
@@ -626,6 +649,7 @@ pub async fn start_console(
 
     Ok((
         ConsoleHandle {
+            audio,
             input: input_tx,
             budget,
             mouse_mode,

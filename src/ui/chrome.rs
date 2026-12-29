@@ -588,6 +588,69 @@ impl Workspace {
             )
     }
 
+    /// A guest may be playing sound without generating display damage.
+    pub(crate) fn watch_audio(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut previous = None;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                if this
+                    .update(cx, |s, cx| {
+                        let next = s
+                            .active_tab()
+                            .filter(|t| t.frame.is_some())
+                            .map(|t| (t.serial, t.handle.audio.status()));
+                        if next != previous {
+                            previous = next;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn audio_button(
+        &self,
+        tab: &crate::ConsoleTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::audio::AudioStatus;
+        let serial = tab.serial;
+        let status = tab.handle.audio.status();
+        let (text, color) = match status {
+            AudioStatus::LocalMute => ("开启声音", theme::accent()),
+            AudioStatus::Disabled | AudioStatus::NoChannel => (status.label(), theme::dim()),
+            AudioStatus::Failed | AudioStatus::Unsupported => (status.label(), theme::danger()),
+            _ => ("静音", theme::text()),
+        };
+        status_action("session-audio")
+            .text_color(color)
+            .child(text)
+            .on_click(cx.listener(move |s, _, w, cx| {
+                let Some(tab) = s
+                    .active_tab()
+                    .filter(|t| t.serial == serial && t.frame.is_some() && t.challenge.is_none())
+                else {
+                    return;
+                };
+                let result = tab.handle.audio.toggle();
+                if let Overlay::Fullscreen(_) = s.overlay {
+                    s.dismiss_overlay(w);
+                }
+                if let Err(hint) = result {
+                    s.report_notice(hint, crate::NOTICE_LIFETIME, w, cx);
+                }
+                cx.notify();
+            }))
+    }
+
     pub(crate) fn render_status_bar(
         &self,
         window: &Window,
@@ -595,12 +658,21 @@ impl Workspace {
     ) -> impl IntoElement {
         let tab = self.active_tab();
         let width = window.viewport_size().width;
-        let compact = width < px(760.);
+        let dual = tab.is_some_and(crate::ConsoleTab::dual_ready);
+        let audio_tab = tab.filter(|t| t.frame.is_some() && t.challenge.is_none());
+        let available = width
+            - px(if dual { 170. } else { 0. })
+            - px(if audio_tab.is_some() { 64. } else { 0. });
+        let compact = available < px(800.);
         let message = self
             .messages
             .iter()
             .any(|m| m.severity != Severity::ListError);
         let quality = tab.filter(|t| t.rdp.is_some() && t.frame.is_some());
+        let audio_status = audio_tab
+            .map(|t| t.handle.audio.status())
+            .filter(|status| !status.unavailable())
+            .map(|status| status.label());
         let detail = tab.map(|t| {
             let Some((w, h)) = t.frame_size() else {
                 return t.id.detail().to_string();
@@ -611,11 +683,15 @@ impl Workspace {
                 "相对移动"
             };
             let layout = self.host_layout.label();
-            if t.rdp.is_some() {
-                format!(
-                    "{w}×{h}  ·  {}  ·  {pointer}  ·  {layout}  ·  ⌘↩ Windows 键  ·  ⌘C / ⌘V 文本、图片、文件",
-                    t.id.detail()
-                )
+            if let crate::Resource::Rdp(p) = &t.id {
+                let size = if t.dual_ready() {
+                    "双屏  ·  2 × 1080p".to_string()
+                } else if p.dual_monitor {
+                    format!("完整桌面  ·  {w}×{h}")
+                } else {
+                    format!("{w}×{h}")
+                };
+                format!("{size}  ·  {layout}  ·  {}", t.id.detail())
             } else {
                 format!("{}  ·  {w}×{h}  ·  {pointer}  ·  {layout}", t.id.detail())
             }
@@ -625,9 +701,9 @@ impl Workspace {
             .flex()
             .flex_row()
             .items_center()
-            .gap_3()
+            .gap(px(if compact { 6. } else { 12. }))
             .flex_shrink_0()
-            .h(px(22.0))
+            .h(px(32.))
             .px_3()
             .bg(theme::panel())
             .border_t_1()
@@ -637,18 +713,18 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_1()
-                    .gap_3()
+                    .gap(px(if compact { 6. } else { 12. }))
                     .min_w_0()
                     .overflow_hidden()
                     .items_center()
                     .when_some(
-                        quality.filter(|_| width >= px(450.) && (!compact || !message)),
+                        quality.filter(|_| available >= px(500.) && (!compact || !message)),
                         |el, t| {
                             let mut reading = t.quality;
                             if compact {
                                 reading.bandwidth_kbps = None;
                             }
-                            if width < px(560.) {
+                            if available < px(560.) {
                                 reading.rtt_ms = None;
                             }
                             let color = match t.quality.rtt_ms {
@@ -680,7 +756,20 @@ impl Workspace {
                             )
                         },
                     )
-                    .when(!message && (!compact || quality.is_none()), |el| {
+                    .when_some(
+                        audio_status.filter(|_| !message && available >= px(410.)),
+                        |el, label| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(theme::dim())
+                                    .child(label),
+                            )
+                        },
+                    )
+                    .when(!message && (!compact || audio_tab.is_none()), |el| {
                         el.child(
                             div()
                                 .text_xs()
@@ -711,24 +800,23 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_shrink_0()
-                    .gap_3()
+                    .gap(px(if compact { 1. } else { 3. }))
                     .items_center()
+                    .when_some(audio_tab, |el, t| el.child(self.audio_button(t, cx)))
+                    .when_some(tab.filter(|_| dual), |el, t| {
+                        el.child(self.monitor_controls(t, cx))
+                    })
                     .when_some(
                         tab.filter(|t| t.can_resize() && (t.hidpi || window.scale_factor() > 1.)),
                         |el, t| {
                             let serial = t.serial;
                             el.child(
-                                div()
-                                    .id("rdp-hidpi")
-                                    .debug_selector(|| "rdp-hidpi".into())
-                                    .text_xs()
-                                    .cursor_pointer()
+                                status_action("rdp-hidpi")
                                     .text_color(if t.hidpi {
                                         theme::accent()
                                     } else {
                                         theme::dim()
                                     })
-                                    .hover(|s| s.text_color(theme::text()))
                                     .child(if t.hidpi { "高清 ✓" } else { "高清" })
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if let Some(tab) = s.active_tab_mut()
@@ -746,14 +834,8 @@ impl Workspace {
                         tab.is_some_and(|t| t.frame.is_some() && t.challenge.is_none()),
                         |el| {
                             el.child(
-                                div()
-                                    .id("screenshot")
-                                    .debug_selector(|| "screenshot".into())
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .cursor_pointer()
+                                status_action("screenshot")
                                     .text_color(theme::accent())
-                                    .hover(|s| s.text_color(theme::text()))
                                     .child(if self.screenshot_task == Some(Screenshot::Copy) {
                                         "复制中…"
                                     } else if compact {
@@ -765,52 +847,40 @@ impl Workspace {
                                         s.screenshot(Screenshot::Copy, w, cx)
                                     })),
                             )
-                            .child(
-                                div()
-                                    .id("save-screenshot")
-                                    .debug_selector(|| "save-screenshot".into())
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .text_color(theme::dim())
-                                    .hover(|s| s.text_color(theme::text()))
-                                    .child(if self.screenshot_task == Some(Screenshot::Save) {
-                                        "保存中…"
-                                    } else {
-                                        "另存为…"
-                                    })
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.screenshot(Screenshot::Save, w, cx)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("cad")
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .text_color(theme::faint())
-                                    .hover(|s| s.text_color(theme::text()))
-                                    .child(if compact {
-                                        "Ctrl+Alt+Del"
-                                    } else {
-                                        "发送 Ctrl+Alt+Del"
-                                    })
-                                    .on_click(cx.listener(|state, _, _, _| {
-                                        state.send_ctrl_alt_del();
-                                    })),
-                            )
+                            .when(available >= px(440.), |el| {
+                                el.child(
+                                    status_action("save-screenshot")
+                                        .text_color(theme::dim())
+                                        .child(if self.screenshot_task == Some(Screenshot::Save) {
+                                            "保存中…"
+                                        } else {
+                                            "另存为…"
+                                        })
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.screenshot(Screenshot::Save, w, cx)
+                                        })),
+                                )
+                            })
+                            .when(available >= px(360.), |el| {
+                                el.child(
+                                    status_action("cad")
+                                        .text_color(theme::dim())
+                                        .child(if compact {
+                                            "Ctrl+Alt+Del"
+                                        } else {
+                                            "发送 Ctrl+Alt+Del"
+                                        })
+                                        .on_click(cx.listener(|state, _, _, _| {
+                                            state.send_ctrl_alt_del();
+                                        })),
+                                )
+                            })
                         },
                     )
-                    .when(self.tabs.len() >= 2, |el| {
+                    .when(self.tabs.len() >= 2 && available >= px(410.), |el| {
                         el.child(
-                            div()
-                                .id("toggle-split")
-                                .debug_selector(|| "toggle-split".into())
-                                .flex_shrink_0()
-                                .text_xs()
-                                .cursor_pointer()
+                            status_action("toggle-split")
                                 .text_color(theme::text())
-                                .hover(|s| s.text_color(theme::accent()))
                                 .child(if self.split.is_some() {
                                     "合并 ⌘D"
                                 } else {
@@ -821,17 +891,12 @@ impl Workspace {
                     })
                     .when(tab.is_some() || window.is_fullscreen(), |el| {
                         el.child(
-                            div()
-                                .id("toggle-fullscreen")
-                                .debug_selector(|| "toggle-fullscreen".into())
-                                .flex_shrink_0()
-                                .px_1()
-                                .text_xs()
-                                .cursor_pointer()
+                            status_action("toggle-fullscreen")
                                 .text_color(theme::text())
-                                .hover(|s| s.text_color(theme::accent()))
                                 .child(if window.is_fullscreen() {
                                     "退出全屏"
+                                } else if compact {
+                                    "全屏"
                                 } else {
                                     "全屏 ⌃⌘F"
                                 })
@@ -848,4 +913,17 @@ impl Workspace {
                     }),
             )
     }
+}
+
+fn status_action(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex_shrink_0()
+        .text_xs()
+        .px_1()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|el| el.bg(theme::selected()))
 }

@@ -327,10 +327,16 @@ fn rdp_form_is_independent_of_incus_and_does_not_forward_or_save_passwords(
     cx.simulate_keystrokes("cmd-n");
     assert!(cx.debug_bounds("rdp-connect").is_some());
     cx.simulate_keystrokes("p c tab a l i c e tab s e c r e t tab w i n tab d e v");
+    for control in ["rdp-audio-1", "rdp-display-1"] {
+        let button = cx.debug_bounds(control).unwrap().center();
+        cx.simulate_click(button, Default::default());
+    }
     let save = cx.debug_bounds("rdp-save").unwrap().center();
     cx.simulate_click(save, Default::default());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("secret") && !text.contains("password"));
+    let saved = rdp::RdpProvider::open(Some(path.clone()));
+    assert!(saved.items[0].audio && saved.items[0].dual_monitor);
     assert!(text.contains("alice") && text.contains("pc:3389"));
     assert!(inputs.try_recv().is_err());
     cx.simulate_keystrokes("cmd-p d e v");
@@ -1692,4 +1698,254 @@ fn rdp_shortcuts_wheel_drag_and_wake_are_session_scoped(cx: &mut TestAppContext)
     });
     cx.simulate_keystrokes("cmd-enter cmd-z");
     assert!(input.try_recv().is_err());
+}
+
+#[test]
+fn dual_monitor_coordinates_exclude_bars_and_other_half() {
+    use ui::MonitorView::*;
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(1000.), px(540.)));
+    let frame = (3840, 1080);
+    let pos = |x, y| point(px(x), px(y));
+    assert_eq!(Primary.position(bounds, frame, pos(30., 20.)), Some((0, 0)));
+    assert_eq!(
+        Secondary.position(bounds, frame, pos(30., 20.)),
+        Some((1920, 0))
+    );
+    assert_eq!(
+        Secondary.position(bounds, frame, pos(989.5, 559.5)),
+        Some((3839, 1079))
+    );
+    assert_eq!(Secondary.position(bounds, frame, pos(990., 230.)), None);
+    assert_eq!(Primary.position(bounds, frame, pos(29., 200.)), None);
+    assert_eq!(Both.position(bounds, frame, pos(510., 25.)), None);
+    assert_eq!(
+        Detached(uuid::Uuid::nil()).position(bounds, frame, pos(510., 290.)),
+        Some((960, 540))
+    );
+}
+
+fn attach_dual_console(s: &mut Workspace, handle: session::ConsoleHandle) {
+    let mut profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+    profile.dual_monitor = true;
+    let (sender, _) = ironrdp_client::rdp::RdpInputSender::channel(4);
+    s.attach_console(1, Resource::Rdp(Arc::new(profile)), handle);
+    s.tabs[0].rdp = Some(rdp_session::Control {
+        resize: None,
+        clipboard: rdp_clipboard::Clipboard::new(sender),
+    });
+}
+
+fn desktop_frame(width: u32) -> Arc<RenderImage> {
+    let frame = image::Frame::new(image::RgbaImage::new(width, 1080));
+    Arc::new(RenderImage::new(smallvec::smallvec![frame]))
+}
+
+#[gpui::test]
+fn dual_monitor_requires_confirmation_and_closes_on_disconnect(cx: &mut TestAppContext) {
+    use rdp_session::EventNotice;
+    use ui::MonitorView;
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut input) = session::ConsoleHandle::channel();
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            attach_dual_console(s, handle);
+            s.apply_rdp_event(1, EventNotice::Frame(desktop_frame(3840)), w, cx);
+            assert!(!s.tabs[0].dual_ready());
+            s.apply_rdp_event(1, EventNotice::DualMonitor(true), w, cx);
+            assert!(s.tabs[0].dual_ready());
+        })
+    });
+    cx.run_until_parked();
+    let right = cx.debug_bounds("monitor-2").unwrap().center();
+    cx.simulate_click(right, Default::default());
+    cx.run_until_parked();
+    let center = cx.debug_bounds("screen-1").unwrap().center();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.tabs[0].monitor, MonitorView::Secondary);
+        assert!(s.send_mouse_motion(center));
+    });
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseMotion {
+            x: 2879..=2880,
+            y: 539..=540
+        })
+    ));
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.send_mouse_button(1, true);
+            s.apply_rdp_event(1, EventNotice::DualMonitor(false), w, cx);
+            assert_eq!(s.tabs[0].monitor, MonitorView::Both);
+            assert!(!s.send_mouse_motion(center));
+            assert!(matches!(
+                input.try_recv(),
+                Ok(InputEvent::MouseButton { pressed: true, .. })
+            ));
+            assert!(matches!(
+                input.try_recv(),
+                Ok(InputEvent::MouseButton { pressed: false, .. })
+            ));
+            s.apply_rdp_event(1, EventNotice::DualMonitor(true), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let detach = cx.debug_bounds("monitor-3").unwrap().center();
+    cx.simulate_click(detach, Default::default());
+    cx.run_until_parked();
+    let companion = cx.update(|w, app| {
+        app.windows()
+            .into_iter()
+            .find(|id| *id != w.window_handle())
+            .unwrap()
+    });
+    let mut second = gpui::VisualTestContext::from_window(companion, &cx.cx);
+    let center =
+        second.update(|w, _| Bounds::new(point(px(0.), px(0.)), w.viewport_size()).center());
+    for (direction, code) in [
+        (gpui::NavigationDirection::Back, scancode::SPICE_BUTTON_SIDE),
+        (
+            gpui::NavigationDirection::Forward,
+            scancode::SPICE_BUTTON_EXTRA,
+        ),
+    ] {
+        let button = MouseButton::Navigate(direction);
+        second.simulate_mouse_down(center, button, Default::default());
+        second.simulate_mouse_up(center, button, Default::default());
+        for down in [true, false] {
+            assert!(matches!(
+                input.try_recv(),
+                Ok(InputEvent::MouseMotion { .. })
+            ));
+            assert!(
+                matches!(input.try_recv(), Ok(InputEvent::MouseButton {button, pressed}) if button == code && pressed == down)
+            );
+        }
+    }
+    second.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseMotion {
+            x: 2879..=2880,
+            y: 539..=540
+        })
+    ));
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: true, .. })
+    ));
+    second.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: false, .. })
+    ));
+    assert_eq!(cx.update(|_, app| app.windows().len()), 1);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).tabs[0].monitor),
+        MonitorView::Both
+    );
+    cx.simulate_click(detach, Default::default());
+    cx.run_until_parked();
+    cx.update(|w, app| {
+        assert_eq!(app.windows().len(), 2);
+        view.update(app, |s, cx| {
+            assert!(s.tabs[0].monitor.detached());
+            s.apply_rdp_event(1, EventNotice::Reconnecting(2), w, cx);
+            assert_eq!(s.tabs[0].monitor, MonitorView::Both);
+            assert!(!s.tabs[0].dual_ready());
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, app| app.windows().len()), 1);
+}
+
+#[gpui::test]
+fn session_audio_buttons_follow_the_active_console(cx: &mut TestAppContext) {
+    use audio::{AudioStatus, Monitor};
+    let (view, cx) = cx.add_window_view(manager);
+    let spice = Monitor::spice();
+    let rdp = Monitor::default();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+            let frame = image::Frame::new(image::RgbaImage::new(320, 200));
+            let frame = Arc::new(RenderImage::new(smallvec::smallvec![frame]));
+            for (serial, id, monitor) in [
+                (1, resource("demo"), spice.clone()),
+                (2, Resource::Rdp(Arc::new(profile)), rdp.clone()),
+            ] {
+                let (mut handle, _) = session::ConsoleHandle::channel();
+                handle.audio = monitor;
+                s.attach_console(serial, id, handle);
+                s.tabs
+                    .iter_mut()
+                    .find(|t| t.serial == serial)
+                    .unwrap()
+                    .frame = Some(frame.clone());
+            }
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let click = |cx: &mut gpui::VisualTestContext| {
+        let button = cx.debug_bounds("session-audio").unwrap().center();
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+    };
+    click(cx);
+    assert_eq!(spice.status(), AudioStatus::NoChannel);
+    assert!(cx.update(|_, app| {
+        view.read(app)
+            .messages
+            .iter()
+            .any(|m| m.text.contains("虚拟声卡"))
+    }));
+    spice.reset(AudioStatus::Idle);
+    click(cx);
+    assert!(spice.audible());
+    cx.simulate_keystrokes("cmd-2");
+    click(cx);
+    assert_eq!(rdp.status(), AudioStatus::LocalMute);
+    assert!(spice.audible());
+    cx.simulate_keystrokes("cmd-1");
+    let enter = cx.debug_bounds("toggle-fullscreen").unwrap().center();
+    cx.simulate_click(enter, Default::default());
+    click(cx);
+    assert_eq!(spice.status(), AudioStatus::LocalMute);
+    assert_eq!(rdp.status(), AudioStatus::LocalMute);
+}
+
+#[gpui::test]
+fn dual_layout_may_arrive_after_the_frame_and_expires_on_size_change(cx: &mut TestAppContext) {
+    use rdp_session::EventNotice::{DualMonitor, Frame};
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            attach_dual_console(s, session::ConsoleHandle::channel().0);
+            let full = desktop_frame(3840);
+            s.apply_rdp_event(1, Frame(full.clone()), w, cx);
+            assert!(s.messages.is_empty(), "a pending layout is not a rejection");
+            s.apply_rdp_event(1, DualMonitor(true), w, cx);
+            assert!(s.tabs[0].dual_ready());
+            s.tabs[0].monitor = ui::MonitorView::Secondary;
+            s.apply_rdp_event(1, Frame(desktop_frame(1920)), w, cx);
+            assert_eq!(s.tabs[0].monitor, ui::MonitorView::Both);
+            s.apply_rdp_event(1, Frame(full.clone()), w, cx);
+            assert!(
+                !s.tabs[0].dual_ready(),
+                "size alone cannot confirm two monitors"
+            );
+            s.apply_rdp_event(1, DualMonitor(true), w, cx);
+            assert!(s.tabs[0].dual_ready());
+            // A cookie reconnect can restore the same layout without resending it.
+            s.apply_rdp_event(1, rdp_session::EventNotice::Reconnecting(1), w, cx);
+            s.apply_rdp_event(1, Frame(full.clone()), w, cx);
+            assert!(s.tabs[0].dual_ready());
+            s.apply_rdp_event(1, rdp_session::EventNotice::Reconnecting(1), w, cx);
+            s.apply_rdp_event(1, Frame(desktop_frame(1920)), w, cx);
+            s.apply_rdp_event(1, Frame(full), w, cx);
+            assert!(!s.tabs[0].dual_ready());
+        })
+    });
 }

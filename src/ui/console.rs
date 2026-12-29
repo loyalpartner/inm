@@ -4,8 +4,8 @@
 use super::clipboard::ClipboardCommand;
 use gpui::{Context, StatefulInteractiveElement};
 use gpui::{
-    InteractiveElement, IntoElement, MouseButton as GpuiMouseButton, ParentElement, Styled,
-    StyledImage, div, img, prelude::FluentBuilder, px,
+    InteractiveElement, IntoElement, MouseButton as GpuiMouseButton, ParentElement, Styled, div,
+    prelude::FluentBuilder, px,
 };
 
 use gpui::rgb;
@@ -15,6 +15,21 @@ use crate::scancode::{
     SPICE_BUTTON_SIDE,
 };
 use crate::{Workspace, theme};
+
+/// Keep both windows in sync, including Back/Forward on five-button mice.
+pub(super) const POINTER_BUTTONS: [(GpuiMouseButton, i32); 5] = [
+    (GpuiMouseButton::Left, SPICE_BUTTON_LEFT),
+    (GpuiMouseButton::Right, SPICE_BUTTON_RIGHT),
+    (GpuiMouseButton::Middle, SPICE_BUTTON_MIDDLE),
+    (
+        GpuiMouseButton::Navigate(gpui::NavigationDirection::Back),
+        SPICE_BUTTON_SIDE,
+    ),
+    (
+        GpuiMouseButton::Navigate(gpui::NavigationDirection::Forward),
+        SPICE_BUTTON_EXTRA,
+    ),
+];
 
 impl Workspace {
     pub(crate) fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -68,53 +83,67 @@ impl Workspace {
                         state.answer_certificate(tab.serial, false, cx);
                         return;
                     }
-                    if event.keystroke.modifiers.platform {
-                        let key = &event.keystroke;
-                        if matches!(key.key.as_str(), "c" | "v")
-                            && !key.modifiers.shift
-                            && !key.modifiers.alt
-                            && !key.modifiers.control
-                        {
-                            let command = if key.key == "v" {
-                                ClipboardCommand::Paste
-                            } else {
-                                ClipboardCommand::Copy
-                            };
-                            if !event.is_held {
-                                state.transfer_clipboard(command, window, cx);
-                            }
-                            return;
-                        }
-                        if !event.is_held && state.rdp_shortcut(key) {
-                            return;
-                        }
-                        if !event.is_held || key.key != "d" {
-                            state.handle_shortcut(&event.keystroke, window, cx);
-                        }
-                        return;
-                    }
-                    // Arm before forwarding the real key. Keep Ctrl down until its
-                    // physical release and preserve Ctrl+C in terminal applications.
-                    let key = &event.keystroke;
-                    if !event.is_held
-                        && key.modifiers.control
-                        && !key.modifiers.alt
-                        && !key.modifiers.shift
-                        && state.pressed_keys.contains(&0x1d)
-                        && crate::scancode::scancode_for_host(
-                            &key.key,
-                            state.host_layout,
-                            state.held_modifiers.shift,
-                        ) == Some(0x2e)
-                    {
-                        state.transfer_clipboard(ClipboardCommand::ObserveCopy, window, cx);
-                    }
-                    state.send_key(key, true);
+                    state.guest_key_down(event, window, cx, false);
                 }),
             )
             .on_key_up(cx.listener(|state, event: &gpui::KeyUpEvent, _, _| {
                 state.send_key(&event.keystroke, false);
             }))
+    }
+
+    pub(super) fn guest_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+        companion: bool,
+    ) {
+        if event.keystroke.modifiers.platform {
+            let key = &event.keystroke;
+            if matches!(key.key.as_str(), "c" | "v")
+                && !key.modifiers.shift
+                && !key.modifiers.alt
+                && !key.modifiers.control
+            {
+                let command = if key.key == "v" {
+                    ClipboardCommand::Paste
+                } else {
+                    ClipboardCommand::Copy
+                };
+                if !event.is_held {
+                    self.transfer_clipboard(command, window, cx);
+                }
+                return;
+            }
+            if !event.is_held && self.rdp_shortcut(key) {
+                return;
+            }
+            if companion {
+                if key.key == "w" && !event.is_held {
+                    self.change_monitor(crate::ui::MonitorView::Both, cx);
+                }
+            } else if !event.is_held || key.key != "d" {
+                self.handle_shortcut(&event.keystroke, window, cx);
+            }
+            return;
+        }
+        // Arm before forwarding the real key. Keep Ctrl down until its
+        // physical release and preserve Ctrl+C in terminal applications.
+        let key = &event.keystroke;
+        if !event.is_held
+            && key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+            && self.pressed_keys.contains(&0x1d)
+            && crate::scancode::scancode_for_host(
+                &key.key,
+                self.host_layout,
+                self.held_modifiers.shift,
+            ) == Some(0x2e)
+        {
+            self.transfer_clipboard(ClipboardCommand::ObserveCopy, window, cx);
+        }
+        self.send_key(key, true);
     }
 
     fn render_pane(
@@ -124,6 +153,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let active = tab.map(|t| &t.id) == self.active.as_ref();
         let frame = tab.and_then(|t| t.frame.clone());
+        let monitor = tab.map(|t| t.monitor).unwrap_or_default();
         let has_tab = tab.is_some();
         let connecting = !self.connecting.is_empty();
         let serial = tab.map_or(0, |t| t.serial);
@@ -155,6 +185,7 @@ impl Workspace {
                                 bounds,
                                 serial,
                                 frame_size,
+                                monitor,
                             }));
                         }
                         if let Some(resize) = resize {
@@ -176,9 +207,7 @@ impl Workspace {
                 .absolute()
                 .size_full()
             })
-            .when_some(frame, |el, frame| {
-                el.child(img(frame).size_full().object_fit(gpui::ObjectFit::Contain))
-            })
+            .when_some(frame, |el, frame| el.child(monitor.image(frame)))
             .when(active, |el| el.children(self.render_rdp_state(cx)))
             .when_some(waiting, |el, t| {
                 let pending = self.connecting.iter().find(|p| p.id == t.id);
@@ -254,9 +283,52 @@ impl Workspace {
                             "选择虚拟机或连接 Windows 远程桌面"
                         }))
                         .when(!connecting, |el| {
-                            el.child(div().text_xs().text_color(theme::faint()).child(
-                                "⌘N 新建 RDP · ⌘P 跳转 · ⌘F 搜索 · ⌘B 侧栏 · ⌘1…9 切换 · ⌘W 关闭",
-                            ))
+                            el.child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .mt_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("start-rdp")
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(theme::selected())
+                                            .text_sm()
+                                            .text_color(theme::accent())
+                                            .hover(|el| el.text_color(theme::text()))
+                                            .child("＋ 连接 Windows  ⌘N")
+                                            .on_click(cx.listener(|s, _, w, cx| {
+                                                s.open_rdp(None, None, w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("start-search")
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(theme::panel())
+                                            .text_sm()
+                                            .text_color(theme::text())
+                                            .hover(|el| el.text_color(theme::accent()))
+                                            .child("快速跳转  ⌘P")
+                                            .on_click(
+                                                cx.listener(|s, _, w, cx| s.open_palette(w, cx)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .mt_2()
+                                    .text_xs()
+                                    .text_color(theme::faint())
+                                    .child("⌘F 搜索  ·  ⌘B 侧栏  ·  ⌘1…9 切换  ·  ⌘W 关闭"),
+                            )
                         }),
                 )
             })
@@ -277,49 +349,39 @@ impl Workspace {
                 // needs the "released elsewhere" case — otherwise dragging out of
                 // the console leaves it held down in the guest.
                 .map(|el| {
-                    [
-                        (GpuiMouseButton::Left, SPICE_BUTTON_LEFT),
-                        (GpuiMouseButton::Right, SPICE_BUTTON_RIGHT),
-                        (GpuiMouseButton::Middle, SPICE_BUTTON_MIDDLE),
-                        (
-                            GpuiMouseButton::Navigate(gpui::NavigationDirection::Back),
-                            SPICE_BUTTON_SIDE,
-                        ),
-                        (
-                            GpuiMouseButton::Navigate(gpui::NavigationDirection::Forward),
-                            SPICE_BUTTON_EXTRA,
-                        ),
-                    ]
-                    .into_iter()
-                    .fold(el, |el, (gpui_button, spice_button)| {
-                        el.on_mouse_down(
-                            gpui_button,
-                            cx.listener(move |state, event: &gpui::MouseDownEvent, window, _| {
-                                if state.send_mouse_motion(event.position) {
-                                    window.focus(&state.console_focus);
-                                    state.send_mouse_button(spice_button, true);
-                                }
-                            }),
-                        )
-                        .on_mouse_up(
-                            gpui_button,
-                            cx.listener(move |state, event: &gpui::MouseUpEvent, _, _| {
-                                // A coalesced drag may end past the last mouse-move.
-                                if state.pressed_buttons.contains(&spice_button)
-                                    && state.active_tab().is_some_and(|t| t.rdp.is_some())
-                                {
-                                    state.send_mouse_motion(event.position);
-                                }
-                                state.send_mouse_button(spice_button, false);
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            gpui_button,
-                            cx.listener(move |state, _, _, _| {
-                                state.send_mouse_button(spice_button, false);
-                            }),
-                        )
-                    })
+                    POINTER_BUTTONS
+                        .into_iter()
+                        .fold(el, |el, (gpui_button, spice_button)| {
+                            el.on_mouse_down(
+                                gpui_button,
+                                cx.listener(
+                                    move |state, event: &gpui::MouseDownEvent, window, _| {
+                                        if state.send_mouse_motion(event.position) {
+                                            window.focus(&state.console_focus);
+                                            state.send_mouse_button(spice_button, true);
+                                        }
+                                    },
+                                ),
+                            )
+                            .on_mouse_up(
+                                gpui_button,
+                                cx.listener(move |state, event: &gpui::MouseUpEvent, _, _| {
+                                    // A coalesced drag may end past the last mouse-move.
+                                    if state.pressed_buttons.contains(&spice_button)
+                                        && state.active_tab().is_some_and(|t| t.rdp.is_some())
+                                    {
+                                        state.send_mouse_motion(event.position);
+                                    }
+                                    state.send_mouse_button(spice_button, false);
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                gpui_button,
+                                cx.listener(move |state, _, _, _| {
+                                    state.send_mouse_button(spice_button, false);
+                                }),
+                            )
+                        })
                 })
             })
             // The first click on the other desktop changes focus only.

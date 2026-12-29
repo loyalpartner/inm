@@ -97,6 +97,10 @@ pub struct Profile {
     pub username: String,
     pub name: String,
     pub group: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dual_monitor: bool,
 }
 
 impl Profile {
@@ -128,6 +132,8 @@ impl Profile {
             username: username.into(),
             name: name.trim().into(),
             group: group.trim().into(),
+            audio: false,
+            dual_monitor: false,
         })
     }
 
@@ -314,6 +320,16 @@ mod tests {
         drop(lock);
         let _next = ProfileLock::acquire(dir.path()).unwrap();
         drop(duplicate);
+    }
+
+    #[test]
+    fn legacy_profiles_keep_their_defaults_and_shape() {
+        let legacy = serde_json::json!({
+            "id":Uuid::new_v4(),"address":"pc:3389","username":"alice","name":"","group":""
+        });
+        let profile: Profile = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!profile.audio && !profile.dual_monitor);
+        assert_eq!(serde_json::to_value(profile).unwrap(), legacy);
     }
 
     #[test]

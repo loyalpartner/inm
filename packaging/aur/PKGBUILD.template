@@ -20,8 +20,8 @@ pkgdesc="Native manager for Incus virtual machines with the SPICE console embedd
 arch=('x86_64')
 url="https://github.com/loyalpartner/inm"
 license=('MIT')
-depends=('spice-gtk' 'vulkan-icd-loader' 'libxkbcommon-x11')
-makedepends=('cargo' 'pkgconf')
+depends=('alsa-lib' 'spice-gtk' 'vulkan-icd-loader' 'libxkbcommon-x11')
+makedepends=('cmake' 'cargo' 'pkgconf')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('@SHA256@')
 

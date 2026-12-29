@@ -16,6 +16,7 @@ class Inm < Formula
   sha256 "dd6af746f9c492f38b781b3daba8f4ab9478fac2878f0403d5dde01740f125ea"
   license "MIT"
 
+  depends_on "cmake" => :build
   depends_on "pkg-config" => :build
   depends_on "rust" => :build
   depends_on "spice-gtk"

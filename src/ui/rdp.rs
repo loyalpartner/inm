@@ -61,6 +61,8 @@ pub(crate) struct RdpDialog {
     error: Option<String>,
     deleting: bool,
     remember: bool,
+    audio: bool,
+    dual_monitor: bool,
     busy: bool,
 }
 
@@ -75,13 +77,16 @@ impl RdpDialog {
         }
     }
     fn profile(&self) -> Result<Profile, String> {
-        Profile::new(
+        let mut profile = Profile::new(
             self.id,
             &self.address,
             &self.username,
             &self.name,
             &self.group,
-        )
+        )?;
+        profile.audio = self.audio;
+        profile.dual_monitor = self.dual_monitor;
+        Ok(profile)
     }
 }
 
@@ -133,6 +138,8 @@ impl Workspace {
             form.username = p.username.clone();
             form.name = p.name.clone();
             form.group = p.group.clone();
+            form.audio = p.audio;
+            form.dual_monitor = p.dual_monitor;
             form.mode = match self.profile_tab(p.id) {
                 Some(tab) if tab.disconnected.is_some() => DialogMode::Retry(tab.serial),
                 Some(_) => DialogMode::Edit,
@@ -348,14 +355,33 @@ impl Workspace {
         let reset = match &event {
             EventNotice::Certificate(_) | EventNotice::ResizeFallback => true,
             EventNotice::Reconnecting(_) => self.tabs[index].reconnecting.is_none(),
-            EventNotice::Quality(_) | EventNotice::Frame(_) | EventNotice::Wake => false,
+            EventNotice::DualMonitor(_)
+            | EventNotice::Quality(_)
+            | EventNotice::Frame(_)
+            | EventNotice::Wake => false,
         };
-        if reset || matches!(event, EventNotice::Wake) {
+        // Cookie reconnects can omit the layout. Keep the last confirmation
+        // only while the desktop dimensions are still compatible with it.
+        let lost_layout = self.tabs[index].dual_confirmed
+            && match &event {
+                EventNotice::DualMonitor(false) => true,
+                EventNotice::Frame(frame) => !crate::ConsoleTab::fits_dual_frame(frame),
+                _ => false,
+            };
+        if reset || lost_layout || matches!(event, EventNotice::Wake) {
             if active {
                 self.release_input();
             }
-            self.tabs[index].scroll_remainder = 0.;
-            self.tabs[index].horizontal_remainder = 0.;
+            let tab = &mut self.tabs[index];
+            tab.scroll_remainder = 0.;
+            tab.horizontal_remainder = 0.;
+        }
+        if reset || lost_layout {
+            let tab = &mut self.tabs[index];
+            tab.monitor = Default::default();
+            if !matches!(event, EventNotice::Reconnecting(_)) {
+                tab.dual_confirmed = false;
+            }
         }
         if reset {
             self.tabs[index].quality = Default::default();
@@ -365,6 +391,18 @@ impl Workspace {
         }
         let tab = &mut self.tabs[index];
         match event {
+            EventNotice::DualMonitor(confirmed) => {
+                // A first frame can arrive before the layout notification.
+                tab.dual_confirmed = confirmed && tab.dual_requested();
+                if !confirmed && active && tab.dual_requested() {
+                    self.report_notice(
+                        "服务器未确认双屏布局，已显示完整桌面",
+                        crate::NOTICE_LIFETIME,
+                        window,
+                        cx,
+                    );
+                }
+            }
             EventNotice::Quality(quality) => {
                 tab.quality = quality;
                 if !active {
@@ -911,6 +949,79 @@ impl Workspace {
                                         w.focus(&s.remote_focus);
                                         cx.notify()
                                     }
+                                })),
+                        ),
+                );
+            }
+        }
+        if !form.deleting {
+            for (id, label, options, enabled, set) in [
+                (
+                    "rdp-audio",
+                    "声音",
+                    ["静音", "在本机播放"],
+                    form.audio,
+                    (|f: &mut RdpDialog, v| f.audio = v) as fn(&mut RdpDialog, bool),
+                ),
+                (
+                    "rdp-display",
+                    "显示器",
+                    ["跟随窗口", "双屏 · 2 × 1080p"],
+                    form.dual_monitor,
+                    |f: &mut RdpDialog, v| f.dual_monitor = v,
+                ),
+            ] {
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(42.))
+                                .text_xs()
+                                .text_color(theme::dim())
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .p_1()
+                                .gap_1()
+                                .bg(theme::bg())
+                                .rounded_md()
+                                .children(options.into_iter().enumerate().map(|(index, text)| {
+                                    let selected = enabled == (index == 1);
+                                    div()
+                                        .id((id, index))
+                                        .debug_selector(move || format!("{id}-{index}"))
+                                        .flex_1()
+                                        .text_center()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(if selected {
+                                            theme::accent()
+                                        } else {
+                                            theme::dim()
+                                        })
+                                        .when(selected, |el| el.bg(theme::selected()))
+                                        .when(!form.busy, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|el| el.text_color(theme::text()))
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    if let Overlay::Rdp(f) = &mut s.overlay
+                                                        && !f.busy
+                                                        && !f.deleting
+                                                    {
+                                                        set(f, index == 1);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        })
+                                        .child(text)
                                 })),
                         ),
                 );
