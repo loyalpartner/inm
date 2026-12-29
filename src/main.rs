@@ -1,10 +1,18 @@
 mod incus;
 mod incus_remote;
 mod input_source;
+mod provider;
+mod rdp;
+mod rdp_clipboard;
+mod rdp_credentials;
+mod rdp_session;
 mod remote_command;
 mod scancode;
+mod screenshot;
+mod session;
 mod spice_session;
 mod ui;
+mod workspace;
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, ParentElement,
@@ -13,8 +21,10 @@ use gpui::{
 };
 use incus::{Vm, VmId};
 use incus_remote::Remote;
+use provider::{Choice, Resource};
 use scancode::{SPICE_BUTTON_WHEEL_DOWN, SPICE_BUTTON_WHEEL_UP};
-use spice_session::InputEvent;
+use screenshot::Screenshot;
+use session::InputEvent;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +44,7 @@ const SCROLL_LINES_PER_NOTCH: f32 = 3.0;
 const SCROLL_LINES_PER_NOTCH: f32 = 1.0;
 
 /// How often the instance list is re-read even when the event stream has
-/// reported nothing — see [`IncusManager::start_refresh_watchdog`]. Long,
+/// reported nothing — see [`Workspace::start_refresh_watchdog`]. Long,
 /// because events carry the latency-sensitive updates; this only has to
 /// bound how long a *broken* stream can hide.
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -155,20 +165,45 @@ fn toggle_collapsed(list: &mut Vec<SharedString>, key: &SharedString) {
     }
 }
 
-/// One open console tab: a live SPICE session plus its latest frame. Tabs stay
+/// One open console tab: a live embedded session plus its latest frame. Tabs stay
 /// connected while in the background, which is the point — switching back is
 /// instant instead of a fresh connect.
 struct ConsoleTab {
     serial: u64,
-    id: VmId,
-    handle: spice_session::ConsoleHandle,
+    id: Resource,
+    handle: session::ConsoleHandle,
     frame: Option<Arc<RenderImage>>,
+    challenge: Option<rdp_session::Challenge>,
+    rdp: Option<rdp_session::Control>,
+    fullscreen_size: Option<rdp_session::Desktop>,
+    hidpi: bool,
+    restored: bool,
+    disconnected: Option<String>,
+    reconnecting: Option<u8>,
+    received_frame: bool,
+    quality: rdp_session::Quality,
     /// Leftover fractional wheel movement below one notch, per tab so
     /// switching tabs mid-scroll doesn't carry another guest's remainder.
     scroll_remainder: f32,
+    horizontal_remainder: f32,
 }
 
 impl ConsoleTab {
+    fn accepts_keys(&self) -> bool {
+        !self.restored
+            && self.challenge.is_none()
+            && (matches!(self.id, Resource::Incus { .. }) || self.frame.is_some())
+    }
+
+    fn can_resize(&self) -> bool {
+        self.frame.is_some()
+            && self.challenge.is_none()
+            && self
+                .rdp
+                .as_ref()
+                .is_some_and(|control| control.resize.is_some())
+    }
+
     /// Guest resolution, straight from the frame — no second copy to keep in
     /// sync with it.
     fn frame_size(&self) -> Option<(u32, u32)> {
@@ -181,9 +216,9 @@ impl ConsoleTab {
 /// arrow keys have landed on.
 struct Palette {
     query: String,
-    /// The highlighted VM itself. An index would silently point at a different
+    /// The highlighted resource itself. An index would silently point at a different
     /// machine when the background refresh reorders the matches.
-    selected: Option<VmId>,
+    selected: Option<Resource>,
 }
 
 /// How long a notice stays on the status bar before it takes itself down.
@@ -247,7 +282,9 @@ enum Overlay {
     Palette(Palette),
     /// The sidebar header's remote list.
     RemoteSwitcher,
+    Fullscreen(ui::FullscreenMenu),
     Remotes(Box<ui::RemoteManager>),
+    Rdp(Box<ui::RdpDialog>),
 }
 
 impl Overlay {
@@ -266,10 +303,14 @@ impl Overlay {
     }
 }
 
-/// Last laid-out bounds of the console element, recorded during paint so
-/// mouse events can be mapped from window space into guest space.
-#[derive(Clone, Default)]
-struct ConsoleBounds(Arc<std::sync::Mutex<Option<gpui::Bounds<gpui::Pixels>>>>);
+/// Pointer events are delivered against the last painted pane. A newer
+/// session or resolution may already be waiting for its first paint.
+#[derive(Clone, Copy)]
+struct ConsoleLayout {
+    bounds: Bounds<gpui::Pixels>,
+    serial: u64,
+    frame_size: Option<(u32, u32)>,
+}
 
 fn guest_position(
     bounds: Bounds<gpui::Pixels>,
@@ -287,35 +328,60 @@ fn guest_position(
 }
 
 struct Pending {
-    id: VmId,
+    id: Resource,
     serial: u64,
     abort: tokio::task::AbortHandle,
 }
 
-struct IncusManager {
+/// The selected Incus inventory and its refresh generation. Live
+/// sessions belong to the workspace and outlive inventory switches.
+struct IncusProvider {
     remote: Result<Arc<Remote>, String>,
     refreshing: bool,
     refresh_again: bool,
     changing: HashSet<VmId>,
-    next_session: u64,
-    wanted: Option<u64>,
     details_seq: u64,
     vms: Vec<Vm>,
-    /// Open console tabs, in tab-bar order.
-    tabs: Vec<ConsoleTab>,
-    tab_scroll: gpui::ScrollHandle,
-    reveal_tab: bool,
-    /// Which tab is shown; also the target for keyboard and mouse input.
-    active: Option<VmId>,
-    /// Instances currently being connected, shown as pending tabs so a click
-    /// gives immediate feedback.
-    connecting: Vec<Pending>,
     collapsed: Vec<SharedString>,
-    filter: String,
     /// `vms` grouped by project and filtered, cached because `render` runs on
     /// every delivered video frame while this only changes on a refresh or a
     /// filter edit.
     grouped: Vec<(SharedString, Vec<Vm>)>,
+    /// Remotes read from the `incus` CLI's own `config.yml` (only the ones
+    /// that are actual Incus servers, not plain image servers).
+    remotes: Vec<incus_remote::Entry>,
+    /// Which remote is currently active — starts at `config.yml`'s
+    /// `default-remote`, changeable from the sidebar header.
+    current_remote: SharedString,
+    /// Bumped on every remote switch so a still-running event listener from
+    /// the previous remote knows to stop instead of reporting events for a
+    /// remote that is no longer current.
+    remote_epoch: u64,
+    /// Cancels the previous remote's event-stream reader. Dropping a tokio
+    /// `JoinHandle` only detaches it, so without this an listener parked on a
+    /// quiet remote's socket would otherwise outlive the window.
+    event_task: Option<tokio::task::AbortHandle>,
+}
+
+struct Workspace {
+    incus: IncusProvider,
+    rdp: rdp::RdpProvider,
+    rdp_section: ui::RdpSection,
+    rdp_activity_write: Option<gpui::Task<()>>,
+    next_session: u64,
+    wanted: Option<u64>,
+    /// Open console tabs, in tab-bar order.
+    tabs: Vec<ConsoleTab>,
+    split: Option<[u64; 2]>,
+    layout: Option<workspace::LayoutFile>,
+    tab_scroll: gpui::ScrollHandle,
+    reveal_tab: bool,
+    /// Which tab is shown; also the target for keyboard and mouse input.
+    active: Option<Resource>,
+    /// Instances currently being connected, shown as pending tabs so a click
+    /// gives immediate feedback.
+    connecting: Vec<Pending>,
+    filter: String,
     /// Status-bar messages, oldest first.
     messages: Vec<Message>,
     /// Hands each message a distinct identity, so an expiry timer clears the
@@ -323,6 +389,14 @@ struct IncusManager {
     /// the same.
     next_message_id: u64,
     sidebar_visible: bool,
+    fullscreen: ui::Fullscreen,
+    screenshot_task: Option<Screenshot>,
+    // Tracks pending confirmation sheets separately from active transfers.
+    // Native sheets may briefly take focus while a request remains valid.
+    paste_request: u64,
+    clipboard_generation: u64,
+    clipboard_progress: Option<rdp_clipboard::Progress>,
+    clipboard_files: Option<rdp_clipboard::Staged>,
     /// Modifier state last forwarded to the guest, so releases can be sent as
     /// their own transitions.
     held_modifiers: gpui::Modifiers,
@@ -351,30 +425,16 @@ struct IncusManager {
     retired_frames: std::collections::VecDeque<(u64, Arc<RenderImage>)>,
     /// Repaint counter the retirement queue is measured against.
     render_seq: u64,
-    console_bounds: ConsoleBounds,
+    console_layout: std::rc::Rc<std::cell::Cell<Option<ConsoleLayout>>>,
     console_focus: gpui::FocusHandle,
     filter_focus: gpui::FocusHandle,
     host_layout: scancode::HostLayout,
-    /// Remotes read from the `incus` CLI's own `config.yml` (only the ones
-    /// that are actual Incus servers, not plain image servers).
-    remotes: Vec<incus_remote::Entry>,
     remote_focus: gpui::FocusHandle,
-    /// Which remote is currently active — starts at `config.yml`'s
-    /// `default-remote`, changeable from the sidebar header.
-    current_remote: SharedString,
-    /// Bumped on every remote switch so a still-running event listener from
-    /// the previous remote knows to stop instead of reporting events for a
-    /// remote that is no longer current.
-    remote_epoch: u64,
-    /// Cancels the previous remote's event-stream reader. Dropping a tokio
-    /// `JoinHandle` only detaches it, so without this an listener parked on a
-    /// quiet remote's socket would otherwise outlive the window.
-    event_task: Option<tokio::task::AbortHandle>,
 }
 
-impl Drop for IncusManager {
+impl Drop for Workspace {
     fn drop(&mut self) {
-        if let Some(task) = self.event_task.take() {
+        if let Some(task) = self.incus.event_task.take() {
             task.abort();
         }
         for pending in self.connecting.drain(..) {
@@ -383,7 +443,7 @@ impl Drop for IncusManager {
     }
 }
 
-impl IncusManager {
+impl Workspace {
     fn new(
         cx: &mut Context<Self>,
         name: String,
@@ -392,25 +452,42 @@ impl IncusManager {
         host_layout: scancode::HostLayout,
     ) -> Self {
         Self {
-            remote,
-            refreshing: false,
-            refresh_again: false,
-            changing: HashSet::new(),
+            incus: IncusProvider {
+                remote,
+                refreshing: false,
+                refresh_again: false,
+                changing: HashSet::new(),
+                details_seq: 0,
+                vms: Vec::new(),
+                collapsed: Vec::new(),
+                grouped: Vec::new(),
+                remotes,
+                current_remote: name.into(),
+                remote_epoch: 0,
+                event_task: None,
+            },
             next_session: 0,
             wanted: None,
-            details_seq: 0,
-            vms: Vec::new(),
             tabs: Vec::new(),
+            split: None,
+            layout: None,
             tab_scroll: gpui::ScrollHandle::new(),
             reveal_tab: false,
             active: None,
+            rdp: Default::default(),
+            rdp_section: Default::default(),
+            rdp_activity_write: None,
             connecting: Vec::new(),
-            collapsed: Vec::new(),
             filter: String::new(),
-            grouped: Vec::new(),
             messages: Vec::new(),
             next_message_id: 0,
             sidebar_visible: true,
+            fullscreen: Default::default(),
+            screenshot_task: None,
+            paste_request: 0,
+            clipboard_generation: 0,
+            clipboard_progress: None,
+            clipboard_files: None,
             held_modifiers: gpui::Modifiers::default(),
             held_capslock: false,
             pressed_keys: HashSet::new(),
@@ -421,35 +498,31 @@ impl IncusManager {
             palette_focus: cx.focus_handle(),
             retired_frames: std::collections::VecDeque::new(),
             render_seq: 0,
-            console_bounds: ConsoleBounds::default(),
+            console_layout: Default::default(),
             console_focus: cx.focus_handle(),
             filter_focus: cx.focus_handle(),
             host_layout,
-            remotes,
             remote_focus: cx.focus_handle(),
-            current_remote: name.into(),
-            remote_epoch: 0,
-            event_task: None,
         }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refreshing {
-            self.refresh_again = true;
+        if self.incus.refreshing {
+            self.incus.refresh_again = true;
             return;
         }
-        let remote = match self.remote.clone() {
+        let remote = match self.incus.remote.clone() {
             Ok(remote) => remote,
             Err(msg) => {
-                self.apply_list(self.remote_epoch, Err(msg));
+                self.apply_list(self.incus.remote_epoch, Err(msg));
                 cx.notify();
                 return;
             }
         };
-        self.refreshing = true;
-        let epoch = self.remote_epoch;
+        self.incus.refreshing = true;
+        let epoch = self.incus.remote_epoch;
         cx.spawn_in(window, async move |this, cx| {
-            let result = spice_session::runtime()
+            let result = crate::session::runtime()
                 .spawn(async move { incus::list_vms(&remote).await })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -457,7 +530,7 @@ impl IncusManager {
                 if !state.apply_list(epoch, result) {
                     return;
                 }
-                if std::mem::take(&mut state.refresh_again) {
+                if std::mem::take(&mut state.incus.refresh_again) {
                     state.refresh(window, cx);
                 }
                 cx.notify();
@@ -468,10 +541,10 @@ impl IncusManager {
     }
 
     fn apply_list(&mut self, epoch: u64, result: Result<Vec<Vm>, String>) -> bool {
-        if self.remote_epoch != epoch {
+        if self.incus.remote_epoch != epoch {
             return false;
         }
-        self.refreshing = false;
+        self.incus.refreshing = false;
         self.messages.retain(|m| m.severity != Severity::ListError);
         match result {
             Ok(vms) => self.set_vms(vms),
@@ -486,7 +559,7 @@ impl IncusManager {
     fn switch_remote(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay(window);
         cx.notify();
-        if self.current_remote == name && self.remote.is_ok() {
+        if self.incus.current_remote == name && self.incus.remote.is_ok() {
             return;
         }
         let remote = match incus_remote::resolve(&name) {
@@ -506,31 +579,21 @@ impl IncusManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_active(None);
-        if let Some(task) = self.event_task.take() {
+        self.release_input();
+        if let Some(task) = self.incus.event_task.take() {
             task.abort();
         }
-        for mut tab in std::mem::take(&mut self.tabs) {
-            if let Some(frame) = tab.frame.take() {
-                self.retire_frame(frame);
-            }
-            tab.handle.stop();
-        }
-        for pending in self.connecting.drain(..) {
-            pending.abort.abort();
-        }
-        self.remote = remote;
-        self.refreshing = false;
-        self.refresh_again = false;
-        self.changing.clear();
-        self.collapsed.clear();
-        self.collapsed_groups.clear();
-        self.filter.clear();
-        self.vms.clear();
-        self.grouped.clear();
-        self.messages.clear();
-        self.current_remote = name;
-        self.remote_epoch += 1;
+        self.incus.remote = remote;
+        self.incus.refreshing = false;
+        self.incus.refresh_again = false;
+        self.incus.changing.clear();
+        self.incus.collapsed.clear();
+
+        self.incus.vms.clear();
+        self.incus.grouped.clear();
+        self.messages.retain(|m| m.severity != Severity::ListError);
+        self.incus.current_remote = name;
+        self.incus.remote_epoch += 1;
         self.refresh(window, cx);
         self.start_event_listener(window, cx);
         cx.notify();
@@ -546,8 +609,8 @@ impl IncusManager {
     /// [`start_refresh_watchdog`] still runs underneath: the event stream is
     /// the fast path, not the only one.
     fn start_event_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let epoch = self.remote_epoch;
-        let Ok(remote) = self.remote.clone() else {
+        let epoch = self.incus.remote_epoch;
+        let Ok(remote) = self.incus.remote.clone() else {
             return;
         };
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<ListChange>();
@@ -555,7 +618,7 @@ impl IncusManager {
         // The websocket read loop lives entirely on the tokio runtime — same
         // split as the SPICE frame pump in `spice_session`, since gpui's own
         // executor cannot poll a tokio I/O type directly.
-        let task = spice_session::runtime().spawn(async move {
+        let task = crate::session::runtime().spawn(async move {
             let mut backoff = EVENT_RECONNECT_BACKOFF;
             loop {
                 // A failure to connect is not reported here: the watchdog
@@ -589,7 +652,7 @@ impl IncusManager {
             }
         });
         // Replaces (and cancels) whichever remote's listener was running.
-        if let Some(previous) = self.event_task.replace(task.abort_handle()) {
+        if let Some(previous) = self.incus.event_task.replace(task.abort_handle()) {
             previous.abort();
         }
 
@@ -600,7 +663,7 @@ impl IncusManager {
                     .update_in(cx, |state, window, cx| {
                         // A newer listener has since taken over for a
                         // different remote; let this one die quietly.
-                        if state.remote_epoch != epoch {
+                        if state.incus.remote_epoch != epoch {
                             return false;
                         }
                         if let ListChange::Event(event) = &change
@@ -692,18 +755,36 @@ impl IncusManager {
         self.messages.retain(|m| m.severity != Severity::Error);
     }
 
-    /// Switch the visible console. Kept in one place so the "only the shown
-    /// tab converts frames" invariant cannot drift between call sites.
-    fn set_active(&mut self, id: Option<VmId>) {
+    fn set_active(&mut self, id: Option<Resource>) {
         self.wanted = None;
         if self.active != id {
             self.release_input();
         }
+        let previous = self.active_tab().map(|tab| tab.serial);
         self.reveal_tab = true;
         self.active = id;
+        if let Some(mut pair) = self.split {
+            self.split = self.active_tab().map(|t| {
+                if !pair.contains(&t.serial) {
+                    pair[usize::from(previous == Some(pair[1]))] = t.serial;
+                }
+                pair
+            });
+        }
+        self.refresh_visibility();
+    }
+
+    fn visible(&self, tab: &ConsoleTab) -> bool {
+        self.active.as_ref() == Some(&tab.id) || self.split.is_some_and(|p| p.contains(&tab.serial))
+    }
+
+    fn refresh_visibility(&self) {
         for tab in &self.tabs {
-            tab.handle
-                .set_visible(self.active.as_ref() == Some(&tab.id));
+            let visible = self.visible(tab);
+            if !visible && let Some(resize) = tab.rdp.as_ref().and_then(|c| c.resize.as_ref()) {
+                resize.send_replace(None);
+            }
+            tab.handle.set_visible(visible);
         }
     }
 
@@ -717,7 +798,12 @@ impl IncusManager {
             // Menus dismiss without disturbing focus; dialogs took it, so
             // they hand it back to the console.
             Overlay::ContextMenu { .. } | Overlay::RemoteSwitcher => true,
-            Overlay::Remotes(_)
+            Overlay::Fullscreen(_) => {
+                self.fullscreen.hide();
+                true
+            }
+            Overlay::Rdp(_)
+            | Overlay::Remotes(_)
             | Overlay::Details { .. }
             | Overlay::Rename { .. }
             | Overlay::Palette(_) => {
@@ -785,24 +871,24 @@ impl IncusManager {
         window.focus(&self.console_focus);
         cx.notify();
 
-        let Ok(remote) = self.remote.clone() else {
+        let Ok(remote) = self.incus.remote.clone() else {
             return;
         };
-        let epoch = self.remote_epoch;
-        if !self.changing.insert(id.clone()) {
+        let epoch = self.incus.remote_epoch;
+        if !self.incus.changing.insert(id.clone()) {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
             let (target, name) = (id.clone(), new_name.clone());
-            let result = spice_session::runtime()
+            let result = crate::session::runtime()
                 .spawn(async move { incus::rename(&remote, &target, &name).await })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update_in(cx, |state, window, cx| {
-                if state.remote_epoch != epoch {
+                if state.incus.remote_epoch != epoch {
                     return;
                 }
-                state.changing.remove(&id);
+                state.incus.changing.remove(&id);
                 if let Err(msg) = result {
                     state.report_error(format!("{}/{}：{msg}", id.project, id.name));
                 }
@@ -815,12 +901,12 @@ impl IncusManager {
     }
 
     fn show_details(&mut self, id: VmId, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(remote) = self.remote.clone() else {
+        let Ok(remote) = self.incus.remote.clone() else {
             return;
         };
-        let epoch = self.remote_epoch;
-        self.details_seq += 1;
-        let seq = self.details_seq;
+        let epoch = self.incus.remote_epoch;
+        self.incus.details_seq += 1;
+        let seq = self.incus.details_seq;
         self.release_input();
         self.overlay = Overlay::Details {
             id: id.clone(),
@@ -830,12 +916,12 @@ impl IncusManager {
 
         cx.spawn_in(window, async move |this, cx| {
             let fetch_id = id.clone();
-            let result = spice_session::runtime()
+            let result = crate::session::runtime()
                 .spawn(async move { incus::details(&remote, &fetch_id).await })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update(cx, |state, cx| {
-                if state.remote_epoch != epoch || state.details_seq != seq {
+                if state.incus.remote_epoch != epoch || state.incus.details_seq != seq {
                     return;
                 }
                 // Only act if the dialog is still showing this VM — the user
@@ -897,7 +983,7 @@ impl IncusManager {
         self.tabs.iter_mut().find(|t| t.id == active)
     }
 
-    fn is_open(&self, id: &VmId) -> bool {
+    fn is_open(&self, id: &Resource) -> bool {
         self.tabs.iter().any(|t| &t.id == id)
     }
 
@@ -905,22 +991,53 @@ impl IncusManager {
         let Some(tab) = self.tabs.iter().find(|t| t.serial == serial) else {
             return false;
         };
+        if tab.disconnected.is_some() {
+            return false;
+        }
         let reason = tab
             .handle
             .failure()
             .unwrap_or_else(|| "控制台连接已断开".into());
         let id = tab.id.clone();
+        if matches!(id, Resource::Rdp(_)) {
+            if self.active.as_ref() == Some(&id) {
+                self.release_input()
+            }
+            let tab = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.serial == serial)
+                .unwrap();
+            tab.challenge = None;
+            tab.rdp = None;
+            tab.quality = Default::default();
+            tab.reconnecting = None;
+            tab.disconnected = Some(reason);
+            if let Some(frame) = tab.frame.take() {
+                self.retire_frame(frame)
+            }
+            return true;
+        }
         self.close_tab(&id);
-        self.report_error(format!("{}：{reason}", id.name));
+        self.report_error(format!("{}：{reason}", id.name()));
         true
     }
 
-    fn close_tab(&mut self, id: &VmId) {
+    fn close_tab(&mut self, id: &Resource) {
         if let Some(pos) = self.tabs.iter().position(|t| &t.id == id) {
             if self.active.as_ref() == Some(id) {
                 self.release_input();
             }
             let mut tab = self.tabs.remove(pos);
+            if tab.restored
+                && let Some(pending) = self.connecting.iter().find(|p| &p.id == id)
+            {
+                self.cancel_pending(pending.serial);
+            }
+            let survivor = self.split.filter(|p| p.contains(&tab.serial)).map(|pair| {
+                self.split = None;
+                pair[usize::from(pair[0] == tab.serial)]
+            });
             // Same reason the frame pump retires images: the atlas slot has to
             // be released explicitly, but only once the GPU can no longer be
             // reading it.
@@ -930,9 +1047,9 @@ impl IncusManager {
             tab.handle.stop();
             if self.active.as_ref() == Some(id) {
                 // Fall back to the neighbour that took its place.
-                let next = self
-                    .tabs
-                    .get(pos)
+                let next = survivor
+                    .and_then(|serial| self.tabs.iter().find(|t| t.serial == serial))
+                    .or_else(|| self.tabs.get(pos))
                     .or_else(|| self.tabs.last())
                     .map(|t| t.id.clone());
                 self.set_active(next);
@@ -946,7 +1063,7 @@ impl IncusManager {
     /// only ever draws tabs that exist, so a click on one that has since been
     /// closed (the close button and the row itself sit on the same pixel) must
     /// do nothing rather than reopen the console.
-    fn focus_tab(&mut self, id: &VmId, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_tab(&mut self, id: &Resource, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_open(id) {
             return;
         }
@@ -961,8 +1078,12 @@ impl IncusManager {
         self.clear_errors();
         window.focus(&self.console_focus);
 
+        let id = self.incus_resource(&id);
         if self.is_open(&id) {
             self.set_active(Some(id));
+            if self.active_tab().is_some_and(|t| t.restored) {
+                self.connect_restored_incus(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -970,9 +1091,12 @@ impl IncusManager {
             self.wanted = Some(pending.serial);
             return;
         }
+        let Ok(remote) = self.incus.remote.clone() else {
+            return;
+        };
         self.next_session += 1;
         self.wanted = Some(self.next_session);
-        self.connect_console(id, self.next_session, false, window, cx);
+        self.connect_console(remote, id, self.next_session, false, window, cx);
     }
 
     fn cancel_pending(&mut self, serial: u64) {
@@ -984,21 +1108,69 @@ impl IncusManager {
         }
     }
 
-    fn attach_console(&mut self, serial: u64, id: VmId, handle: spice_session::ConsoleHandle) {
+    fn attach_console(&mut self, serial: u64, id: Resource, handle: session::ConsoleHandle) {
+        let restored = self
+            .tabs
+            .iter()
+            .find(|t| t.restored && t.id == id)
+            .map(|t| t.serial);
+        self.attach_or_replace_console(serial, id, handle, restored);
+    }
+
+    fn attach_or_replace_console(
+        &mut self,
+        serial: u64,
+        id: Resource,
+        handle: session::ConsoleHandle,
+        retry: Option<u64>,
+    ) {
         let tab = ConsoleTab {
             serial,
             id: id.clone(),
             handle,
             frame: None,
+            challenge: None,
+            rdp: None,
+            fullscreen_size: None,
+            hidpi: false,
+            restored: false,
+            disconnected: None,
+            reconnecting: None,
+            received_frame: false,
+            quality: Default::default(),
             scroll_remainder: 0.0,
+            horizontal_remainder: 0.0,
         };
         // Keep a project's tabs adjacent so groups stay
         // contiguous, the way Chrome moves a tab into its
         // group rather than leaving it stranded.
-        match self.tabs.iter().rposition(|t| t.id.project == id.project) {
-            Some(last) => self.tabs.insert(last + 1, tab),
-            None => self.tabs.push(tab),
+        let previous = retry.and_then(|old| {
+            self.tabs
+                .iter()
+                .position(|t| t.serial == old && t.disconnected.is_some())
+        });
+        let mut slot = None;
+        if let Some(index) = previous {
+            // end_session already retired the frame and released input.
+            // Avoid activating a neighbouring tab for a single update.
+            let old = self.tabs.remove(index);
+            if let Some(pair) = &mut self.split {
+                for pane in pair.iter_mut().filter(|s| **s == old.serial) {
+                    *pane = serial;
+                }
+            }
+            if old.id.group() == id.group() {
+                slot = Some(index);
+            }
+            old.handle.stop();
         }
+        let index = slot.unwrap_or_else(|| {
+            self.tabs
+                .iter()
+                .rposition(|t| t.id.group() == id.group())
+                .map_or(self.tabs.len(), |last| last + 1)
+        });
+        self.tabs.insert(index, tab);
         // The user may now be typing into a dialog or have selected a different tab.
         if self.wanted == Some(serial) || self.active.is_none() {
             let wanted = self.wanted;
@@ -1007,23 +1179,95 @@ impl IncusManager {
                 self.wanted = wanted;
             }
         } else if let Some(tab) = self.tabs.iter().find(|t| t.serial == serial) {
-            tab.handle.set_visible(false);
+            tab.handle.set_visible(self.visible(tab));
         }
+    }
+
+    fn watch_frames(
+        &self,
+        serial: u64,
+        mut frames: futures::channel::mpsc::UnboundedReceiver<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(mut image) = frames.next().await {
+                // Only the newest frame is worth painting; uploading
+                // every queued one just burns GPU time to show images
+                // that are already stale.
+                #[allow(deprecated)]
+                // try_recv returns Result<T, _>; this needs "is one ready?"
+                while let Ok(Some(newer)) = frames.try_next() {
+                    image = newer;
+                }
+
+                let still_open = this
+                    .update(cx, |state, cx| {
+                        let Some(tab) = state.tabs.iter_mut().find(|t| t.serial == serial) else {
+                            return false;
+                        };
+                        let previous = tab.frame.replace(image);
+                        // Each frame is a distinct RenderImage, so its
+                        // atlas entry must be released explicitly or the
+                        // sprite atlas grows without bound — but not
+                        // before the GPU is done with it.
+                        if let Some(previous) = previous {
+                            state.retire_frame(previous);
+                        }
+                        // Unconditionally, even for a tab that is not on
+                        // screen. This used to be guarded on the tab
+                        // being active, to keep a background tab from
+                        // forcing repaints — but a background tab does
+                        // not produce frames in the first place
+                        // (`set_visible(false)` stops the conversion),
+                        // so the guard bought nothing and cost a lost
+                        // wakeup: `frame_in_flight` is cleared *only* by
+                        // `render`, `render` runs only on a notify, and
+                        // a frame that arrived without one left the flag
+                        // stuck, so the producer never built another.
+                        // That is the black console that came back the
+                        // moment you switched tabs.
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_open {
+                    break;
+                }
+            }
+
+            // The stream ends both when close_tab() already tore the
+            // console down (expected — the tab is gone by now, do
+            // nothing) and when the connection dropped out from under
+            // a still-open tab (unexpected — say so, instead of
+            // leaving a frozen console with no explanation).
+            this.update(cx, |state, cx| {
+                if state.end_session(serial) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn connect_console(
         &mut self,
-        id: VmId,
+        remote: Arc<Remote>,
+        id: Resource,
         serial: u64,
         force: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(remote) = self.remote.clone() else {
+        let Resource::Incus { vm, .. } = &id else {
             return;
         };
-        let task =
-            spice_session::runtime().spawn(spice_session::start_console(remote, id.clone(), force));
+        let task = session::runtime().spawn(spice_session::start_console(
+            remote.clone(),
+            vm.clone(),
+            force,
+        ));
         self.connecting.retain(|p| p.serial != serial);
         self.reveal_tab = true;
         self.connecting.push(Pending {
@@ -1048,74 +1292,16 @@ impl IncusManager {
                 return;
             }
             match result {
-                Ok((handle, mut frames)) => {
-                    if this
-                        .update(cx, |state, cx| {
-                            state.connecting.retain(|p| p.serial != serial);
-                            state.attach_console(serial, id.clone(), handle);
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-
-                    use futures::StreamExt;
-                    while let Some(mut image) = frames.next().await {
-                        // Only the newest frame is worth painting; uploading
-                        // every queued one just burns GPU time to show images
-                        // that are already stale.
-                        #[allow(deprecated)]
-                        // try_recv returns Result<T, _>; this needs "is one ready?"
-                        while let Ok(Some(newer)) = frames.try_next() {
-                            image = newer;
-                        }
-
-                        let still_open = this
-                            .update(cx, |state, cx| {
-                                let Some(tab) = state.tabs.iter_mut().find(|t| t.serial == serial)
-                                else {
-                                    return false;
-                                };
-                                let previous = tab.frame.replace(image);
-                                // Each frame is a distinct RenderImage, so its
-                                // atlas entry must be released explicitly or the
-                                // sprite atlas grows without bound — but not
-                                // before the GPU is done with it.
-                                if let Some(previous) = previous {
-                                    state.retire_frame(previous);
-                                }
-                                // Unconditionally, even for a tab that is not on
-                                // screen. This used to be guarded on the tab
-                                // being active, to keep a background tab from
-                                // forcing repaints — but a background tab does
-                                // not produce frames in the first place
-                                // (`set_visible(false)` stops the conversion),
-                                // so the guard bought nothing and cost a lost
-                                // wakeup: `frame_in_flight` is cleared *only* by
-                                // `render`, `render` runs only on a notify, and
-                                // a frame that arrived without one left the flag
-                                // stuck, so the producer never built another.
-                                // That is the black console that came back the
-                                // moment you switched tabs.
-                                cx.notify();
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !still_open {
-                            break;
-                        }
-                    }
-
-                    // The stream ends both when close_tab() already tore the
-                    // console down (expected — the tab is gone by now, do
-                    // nothing) and when the connection dropped out from under
-                    // a still-open tab (unexpected — say so, instead of
-                    // leaving a frozen console with no explanation).
+                Ok((handle, frames)) => {
                     this.update(cx, |state, cx| {
-                        if state.end_session(serial) {
-                            cx.notify();
-                        }
+                        let Some(pos) = state.connecting.iter().position(|p| p.serial == serial)
+                        else {
+                            return;
+                        };
+                        let id = state.connecting.remove(pos).id;
+                        state.attach_console(serial, id, handle);
+                        state.watch_frames(serial, frames, cx);
+                        cx.notify();
                     })
                     .ok();
                 }
@@ -1125,17 +1311,20 @@ impl IncusManager {
                         &spice_session::StartError::AlreadyConnected.message(),
                         Some(&format!(
                             "{}/{} 已有会话，是否强制接管？",
-                            id.project, id.name
+                            id.group(),
+                            id.name()
                         )),
                         &["取消", "强制接管"],
                     );
                     let take_over = matches!(answer.await, Ok(1));
                     this.update_in(cx, |state, window, cx| {
-                        if !state.connecting.iter().any(|p| p.serial == serial) {
+                        let Some(pending) = state.connecting.iter().find(|p| p.serial == serial)
+                        else {
                             return;
-                        }
+                        };
                         if take_over && !force {
-                            state.connect_console(id.clone(), serial, true, window, cx);
+                            let id = pending.id.clone();
+                            state.connect_console(remote, id, serial, true, window, cx);
                         } else {
                             state.cancel_pending(serial);
                             if force {
@@ -1173,25 +1362,25 @@ impl IncusManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(remote) = self.remote.clone() else {
+        let Ok(remote) = self.incus.remote.clone() else {
             return;
         };
-        let epoch = self.remote_epoch;
-        if !self.changing.insert(id.clone()) {
+        let epoch = self.incus.remote_epoch;
+        if !self.incus.changing.insert(id.clone()) {
             return;
         }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let target = id.clone();
-            let result = spice_session::runtime()
+            let result = crate::session::runtime()
                 .spawn(async move { action.run(&remote, &target).await })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update_in(cx, |state, window, cx| {
-                if state.remote_epoch != epoch {
+                if state.incus.remote_epoch != epoch {
                     return;
                 }
-                state.changing.remove(&id);
+                state.incus.changing.remove(&id);
                 if let Err(msg) = result {
                     state.report_error(format!("{}/{}：{msg}", id.project, id.name));
                 }
@@ -1212,13 +1401,19 @@ impl IncusManager {
         let Some(tab) = self.active_tab() else {
             return false;
         };
+        if tab.challenge.is_some() {
+            return false;
+        }
         let Some(size) = tab.frame_size() else {
             return false;
         };
-        let Some(bounds) = *self.console_bounds.0.lock().unwrap() else {
+        let Some(layout) = self.console_layout.get() else {
             return false;
         };
-        let Some((x, y)) = guest_position(bounds, size, position) else {
+        if layout.serial != tab.serial || layout.frame_size != Some(size) {
+            return false;
+        }
+        let Some((x, y)) = guest_position(layout.bounds, size, position) else {
             return false;
         };
         tab.handle.send_input(InputEvent::MouseMotion { x, y });
@@ -1237,7 +1432,27 @@ impl IncusManager {
         }
     }
 
+    fn cancel_clipboard(&mut self) {
+        self.clipboard_progress = None;
+        self.clipboard_generation = self.clipboard_generation.wrapping_add(1);
+        if let Some(control) = self.active_tab().and_then(|tab| tab.rdp.as_ref()) {
+            control.clipboard.cancel();
+        }
+    }
+
+    fn invalidate_paste(&mut self) {
+        self.paste_request = self.paste_request.wrapping_add(1);
+    }
+
     fn release_input(&mut self) {
+        self.invalidate_paste();
+        self.release_on_blur();
+    }
+
+    // Only a temporary loss of native focus may preserve a confirmation.
+    // Session changes, explicit commands and wake must invalidate it.
+    fn release_on_blur(&mut self) {
+        self.cancel_clipboard();
         let keys = std::mem::take(&mut self.pressed_keys);
         let buttons = std::mem::take(&mut self.pressed_buttons);
         if let Some(tab) = self.active_tab() {
@@ -1256,14 +1471,32 @@ impl IncusManager {
     /// SPICE carries the wheel as discrete button-4/5 clicks, not a
     /// continuous delta, so accumulate movement and emit whole notches.
     fn send_mouse_scroll(&mut self, event: &gpui::ScrollWheelEvent) {
-        let lines = match event.delta {
-            gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y) / SCROLL_NOTCH,
-            gpui::ScrollDelta::Lines(delta) => delta.y / SCROLL_LINES_PER_NOTCH,
+        let (horizontal, lines) = match event.delta {
+            gpui::ScrollDelta::Pixels(delta) => (
+                -f32::from(delta.x) / SCROLL_NOTCH,
+                f32::from(delta.y) / SCROLL_NOTCH,
+            ),
+            gpui::ScrollDelta::Lines(delta) => (
+                -delta.x / SCROLL_LINES_PER_NOTCH,
+                delta.y / SCROLL_LINES_PER_NOTCH,
+            ),
         };
+        if !horizontal.is_finite() || !lines.is_finite() {
+            return;
+        }
 
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if tab.rdp.is_some() {
+            tab.horizontal_remainder += horizontal;
+            let ticks = tab.horizontal_remainder.trunc();
+            tab.horizontal_remainder -= ticks;
+            for _ in 0..(ticks.abs() as u32).min(10) {
+                tab.handle
+                    .send_input(InputEvent::HorizontalScroll { right: ticks > 0. });
+            }
+        }
         tab.scroll_remainder += lines;
         let notches = tab.scroll_remainder.trunc();
         tab.scroll_remainder -= notches;
@@ -1282,19 +1515,49 @@ impl IncusManager {
     /// Ctrl+Alt+Del cannot be typed on a Mac keyboard, so offer it explicitly.
     fn send_ctrl_alt_del(&self) {
         let Some(tab) = self.active_tab() else { return };
-        let Some(combo) = ["control", "alt", "delete"]
-            .into_iter()
-            .map(scancode::scancode_for)
-            .collect::<Option<Vec<_>>>()
-        else {
+        if tab.frame.is_some() && tab.challenge.is_none() {
+            self.tap_chord(&[0x1d, 0x38, 0xe053]);
+        }
+    }
+
+    // A synthetic chord must not release a key the user is physically holding.
+    fn tap_chord(&self, codes: &[u32]) {
+        let Some(tab) = self.active_tab().filter(|t| t.accepts_keys()) else {
             return;
         };
-        for code in combo.iter().copied() {
+        let keys = codes
+            .iter()
+            .copied()
+            .filter(|code| !self.pressed_keys.contains(code));
+        for code in keys.clone() {
             tab.handle.send_input(InputEvent::KeyPress(code));
         }
-        for code in combo.iter().rev() {
-            tab.handle.send_input(InputEvent::KeyRelease(*code));
+        for code in keys.rev() {
+            tab.handle.send_input(InputEvent::KeyRelease(code));
         }
+    }
+
+    fn rdp_shortcut(&self, key: &gpui::Keystroke) -> bool {
+        if key.modifiers.alt
+            || key.modifiers.control
+            || key.modifiers.shift
+            || !key.modifiers.platform
+            || self
+                .active_tab()
+                .is_none_or(|t| t.rdp.is_none() || t.frame.is_none() || t.challenge.is_some())
+        {
+            return false;
+        }
+        match key.key.as_str() {
+            "enter" => self.tap_chord(&[0xe05b]),
+            "a" | "s" | "z" | "y" | "x" => {
+                if let Some(code) = scancode::scancode_for(&key.key) {
+                    self.tap_chord(&[0x1d, code]);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Forward one key transition to the guest.
@@ -1320,7 +1583,7 @@ impl IncusManager {
     }
 
     fn forward_key(&mut self, code: u32, pressed: bool) {
-        if self.active.is_none() {
+        if !self.active_tab().is_some_and(ConsoleTab::accepts_keys) {
             return;
         }
         if pressed {
@@ -1374,12 +1637,9 @@ impl IncusManager {
         if capslock.on == before {
             return;
         }
-        let Some(tab) = self.active_tab() else { return };
-        let Some(code) = scancode::scancode_for("capslock") else {
-            return;
-        };
-        tab.handle.send_input(InputEvent::KeyPress(code));
-        tab.handle.send_input(InputEvent::KeyRelease(code));
+        if let Some(code) = scancode::scancode_for("capslock") {
+            self.tap_chord(&[code]);
+        }
     }
 
     /// App-level shortcuts. Cmd is the modifier because Linux guests almost
@@ -1394,14 +1654,35 @@ impl IncusManager {
         if !keystroke.modifiers.platform {
             return false;
         }
+        if ui::fullscreen_shortcut(keystroke) {
+            self.toggle_fullscreen(window, cx);
+            return true;
+        }
         match keystroke.key.as_str() {
+            "d" if !keystroke.modifiers.shift
+                && !keystroke.modifiers.control
+                && !keystroke.modifiers.alt =>
+            {
+                self.toggle_split(window, cx)
+            }
             "w" => {
                 if let Some(id) = self.active.clone() {
                     self.close_tab(&id);
                     cx.notify();
                 }
             }
+            "s" | "S" if keystroke.modifiers.shift => self.screenshot(
+                if keystroke.modifiers.alt {
+                    Screenshot::Save
+                } else {
+                    Screenshot::Copy
+                },
+                window,
+                cx,
+            ),
             "r" => self.refresh(window, cx),
+            "b" if self.fullscreen.active => self.toggle_toolbar(cx),
+            "f" if self.fullscreen.active => self.open_palette(window, cx),
             "b" => {
                 self.sidebar_visible = !self.sidebar_visible;
                 cx.notify();
@@ -1412,6 +1693,7 @@ impl IncusManager {
                 cx.notify();
             }
             "p" => self.open_palette(window, cx),
+            "n" => self.open_rdp(None, None, window, cx),
             digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
                 let index = digit.parse::<usize>().unwrap_or(1) - 1;
                 if let Some(id) = self.tabs.get(index).map(|t| t.id.clone()) {
@@ -1441,26 +1723,73 @@ impl IncusManager {
         cx.notify();
     }
 
-    /// Rows shown in the palette: every VM whose project or name contains the
-    /// query, running ones first so the common case is one keystroke away.
-    fn palette_matches(&self) -> Vec<Vm> {
+    /// Both providers participate in quick open. Show available targets first.
+    fn palette_matches(&self) -> Vec<Choice> {
         let Some(palette) = self.overlay.palette() else {
-            return Vec::new();
+            return vec![];
         };
         let needle = palette.query.to_lowercase();
-        let mut matches: Vec<Vm> = self
+        let mut matches: Vec<_> = self
+            .incus
             .vms
             .iter()
-            .filter(|vm| {
-                needle.is_empty()
-                    || vm.id.name.to_lowercase().contains(&needle)
-                    || vm.id.project.to_lowercase().contains(&needle)
+            .filter(|vm| self.matches_vm(vm, &needle))
+            .map(|vm| Choice {
+                id: self.incus_resource(&vm.id),
+                state: Some(vm.state),
             })
-            .cloned()
+            .chain(
+                self.rdp
+                    .items
+                    .iter()
+                    .filter(|p| p.matches(&needle))
+                    .map(|p| Choice {
+                        id: Resource::Rdp(Arc::new(p.clone())),
+                        state: None,
+                    }),
+            )
             .collect();
-        matches.sort_by_key(|vm| !vm.running());
+        // Rank before truncating so saved desktops are discoverable even
+        // when a large Incus inventory fills all twelve quick-open slots.
+        matches.sort_by_cached_key(|row| {
+            let exact = !needle.is_empty() && row.id.name().to_lowercase() == needle;
+            let (favorite, recent) = match &row.id {
+                Resource::Rdp(p) => (
+                    self.rdp.activity.favorites.contains(&p.id),
+                    self.rdp.activity.recent_index(p.id),
+                ),
+                _ => (false, None),
+            };
+            (
+                !row.available(),
+                !exact,
+                !favorite,
+                recent.unwrap_or(usize::MAX),
+            )
+        });
         matches.truncate(12);
         matches
+    }
+
+    fn matches_vm(&self, vm: &Vm, needle: &str) -> bool {
+        needle.is_empty()
+            || vm.id.name.to_lowercase().contains(needle)
+            || vm.id.project.to_lowercase().contains(needle)
+            || self.incus.current_remote.to_lowercase().contains(needle)
+            || "incus".contains(needle)
+    }
+
+    fn open_choice(&mut self, row: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_palette(window, cx);
+        match &row.id {
+            Resource::Rdp(profile) => self.open_profile(profile, window, cx),
+            Resource::Incus { vm, remote }
+                if remote == &self.incus.current_remote && row.available() =>
+            {
+                self.open_or_focus(vm.clone(), window, cx)
+            }
+            _ => self.report_error("该虚拟机未运行或远端已改变"),
+        }
     }
 
     fn handle_palette_key(
@@ -1523,12 +1852,7 @@ impl IncusManager {
                     .and_then(|id| matches.iter().find(|vm| &vm.id == id).cloned())
                     .or_else(|| matches.first().cloned());
                 if let Some(vm) = chosen {
-                    self.close_palette(window, cx);
-                    if vm.running() {
-                        self.open_or_focus(vm.id, window, cx);
-                    } else {
-                        self.report_error("该虚拟机未运行");
-                    }
+                    self.open_choice(&vm, window, cx);
                 }
                 return;
             }
@@ -1565,7 +1889,7 @@ impl IncusManager {
     }
 
     fn set_vms(&mut self, vms: Vec<Vm>) {
-        self.vms = vms;
+        self.incus.vms = vms;
         self.regroup();
     }
 
@@ -1574,8 +1898,8 @@ impl IncusManager {
     fn regroup(&mut self) {
         let needle = self.filter.to_lowercase();
         let mut groups: Vec<(SharedString, Vec<Vm>)> = Vec::new();
-        for vm in &self.vms {
-            if !needle.is_empty() && !vm.id.name.to_lowercase().contains(&needle) {
+        for vm in &self.incus.vms {
+            if !self.matches_vm(vm, &needle) {
                 continue;
             }
             match groups.last_mut() {
@@ -1583,20 +1907,22 @@ impl IncusManager {
                 _ => groups.push((vm.id.project.clone(), vec![vm.clone()])),
             }
         }
-        self.grouped = groups;
+        self.incus.grouped = groups;
     }
 }
 
-impl Render for IncusManager {
+impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A repaint is about to happen, so whatever frame the console handed
         // over has been consumed — let its session build the next one. This is
         // what paces frame production to the renderer instead of to a timer.
-        if let Some(tab) = self.active_tab() {
+        for tab in self.tabs.iter().filter(|t| self.visible(t)) {
             tab.handle.frame_painted();
         }
         self.render_seq = self.render_seq.wrapping_add(1);
         self.release_retired_frames(window);
+        self.sync_fullscreen(window, cx);
+        let immersive = self.fullscreen.active;
 
         div()
             .relative()
@@ -1623,7 +1949,7 @@ impl Render for IncusManager {
                     }
                 },
             ))
-            .child(self.render_tab_bar(cx))
+            .when(!immersive, |el| el.child(self.render_tab_bar(cx)))
             .child(
                 div()
                     .flex()
@@ -1631,7 +1957,7 @@ impl Render for IncusManager {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(self.sidebar_visible, |el| {
+                    .when(!immersive && self.sidebar_visible, |el| {
                         el.child(self.render_sidebar(window, cx))
                     })
                     .child(
@@ -1648,7 +1974,11 @@ impl Render for IncusManager {
                             .child(self.render_console(cx)),
                     ),
             )
-            .child(self.render_status_bar(cx))
+            .when(!immersive, |el| {
+                el.child(self.render_status_bar(window, cx))
+            })
+            .when(immersive, |el| el.child(self.render_fullscreen(window, cx)))
+            .children(self.render_clipboard_progress(cx))
             .when(self.overlay.palette().is_some(), |el| {
                 el.child(self.render_palette(cx))
             })
@@ -1656,6 +1986,7 @@ impl Render for IncusManager {
             .children(self.render_details(cx))
             .children(self.render_rename(cx))
             .children(self.render_remotes(cx))
+            .children(self.render_rdp(cx))
             .when(matches!(self.overlay, Overlay::RemoteSwitcher), |el| {
                 el.child(self.render_remote_switcher(cx))
             })
@@ -1683,30 +2014,41 @@ fn main() {
                 cx.new(|cx| {
                     let name =
                         incus_remote::default_remote_name().unwrap_or_else(|_| "local".into());
-                    let mut state = IncusManager::new(
+                    let remotes = incus_remote::list_remotes();
+                    let remotes_loaded = remotes.is_ok();
+                    let mut state = Workspace::new(
                         cx,
                         name.clone(),
                         incus_remote::resolve(&name),
-                        incus_remote::list_remotes().unwrap_or_default(),
+                        remotes.unwrap_or_default(),
                         scancode::HostLayout::detect(),
                     );
+                    state.rdp = rdp::RdpProvider::load();
+                    state.restore_workspace(remotes_loaded);
+                    cx.on_app_quit(|s, _| {
+                        s.save_workspace();
+                        async {}
+                    })
+                    .detach();
+                    cx.on_release(|s, _| s.save_workspace()).detach();
                     state.refresh(window, cx);
                     state.start_event_listener(window, cx);
                     state.start_refresh_watchdog(window, cx);
                     // Everything typed in this window is meant literally, not
                     // composed by an IME — see `input_source`.
                     cx.on_blur(&state.console_focus, window, |state, _, _| {
-                        state.release_input()
+                        state.release_on_blur()
                     })
                     .detach();
-                    cx.observe_window_activation(window, |state, window, _cx| {
+                    cx.observe_window_activation(window, |state, window, cx| {
                         if window.is_window_active() {
                             input_source::switch_to_ascii_capable();
                         } else {
                             // Selecting a source is global, so leaving inm
                             // has to hand the user's own IME back.
-                            state.release_input();
+                            state.release_on_blur();
                             state.held_modifiers = Default::default();
+                            cx.notify();
                             input_source::restore();
                         }
                     })

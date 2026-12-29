@@ -3,13 +3,18 @@
 //! Split out of `main.rs`, which had grown to 2800 lines with more than half
 //! of it rendering — the state machine and the widgets that show it were
 //! interleaved to the point where neither could be read on its own. The
-//! `IncusManager` methods here are the same ones as before, just grouped by
+//! `Workspace` methods here are the same ones as before, just grouped by
 //! what they draw.
 
 mod chrome;
+mod clipboard;
 mod console;
+mod fullscreen;
 mod overlays;
+mod rdp;
 mod remotes;
+pub(crate) use fullscreen::{Fullscreen, FullscreenMenu, fullscreen_shortcut};
+pub(crate) use rdp::{RdpDialog, RdpSection};
 pub(crate) use remotes::RemoteManager;
 
 use gpui::{IntoElement, SharedString, Styled, div, px};

@@ -8,8 +8,15 @@ fn id(name: &str) -> VmId {
     }
 }
 
-fn manager(window: &mut Window, cx: &mut Context<IncusManager>) -> IncusManager {
-    let mut state = IncusManager::new(
+fn resource(name: &str) -> Resource {
+    Resource::Incus {
+        remote: "mock".into(),
+        vm: id(name),
+    }
+}
+
+fn manager(window: &mut Window, cx: &mut Context<Workspace>) -> Workspace {
+    let mut state = Workspace::new(
         cx,
         "mock".into(),
         Err("no network".into()),
@@ -57,14 +64,14 @@ fn stale_refresh_cannot_overwrite_new_data_or_clear_action_errors(cx: &mut TestA
     let (view, cx) = cx.add_window_view(manager);
     cx.update(|_, app| {
         view.update(app, |state, _| {
-            state.remote_epoch = 2;
-            state.refreshing = true;
+            state.incus.remote_epoch = 2;
+            state.incus.refreshing = true;
             state.report_error("operation failed");
             state.push_message("stale".into(), Severity::ListError);
             assert!(!state.apply_list(0, Ok(vec![])));
             assert!(!state.apply_list(1, Err("offline".into())));
-            assert!(state.refreshing);
-            assert_eq!(state.vms.len(), 1);
+            assert!(state.incus.refreshing);
+            assert_eq!(state.incus.vms.len(), 1);
             assert!(state.apply_list(2, Ok(vec![])));
             assert_eq!(state.messages.len(), 1);
             assert_eq!(state.messages[0].text, "operation failed");
@@ -77,18 +84,18 @@ fn delayed_disconnect_and_connection_order(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(manager);
     cx.update(|window, app| {
         view.update(app, |s, cx| {
-            s.attach_console(1, id("a"), spice_session::ConsoleHandle::recording().0);
-            s.close_tab(&id("a"));
+            s.attach_console(1, resource("a"), session::ConsoleHandle::channel().0);
+            s.close_tab(&resource("a"));
             s.wanted = Some(3);
             s.open_palette(window, cx);
-            s.attach_console(3, id("a"), spice_session::ConsoleHandle::recording().0);
-            s.attach_console(2, id("b"), spice_session::ConsoleHandle::recording().0);
+            s.attach_console(3, resource("a"), session::ConsoleHandle::channel().0);
+            s.attach_console(2, resource("b"), session::ConsoleHandle::channel().0);
             assert!(s.palette_focus.is_focused(window));
             assert!(!s.end_session(1));
-            assert!(s.active.as_ref() == Some(&id("a")));
+            assert!(s.active.as_ref() == Some(&resource("a")));
             assert!(s.messages.is_empty());
             assert!(s.end_session(3));
-            assert!(s.active.as_ref() == Some(&id("b")));
+            assert!(s.active.as_ref() == Some(&resource("b")));
         })
     });
 }
@@ -96,12 +103,12 @@ fn delayed_disconnect_and_connection_order(cx: &mut TestAppContext) {
 #[gpui::test]
 fn tab_change_releases_keys_and_buttons_on_original_guest(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(manager);
-    let (a, arx) = spice_session::ConsoleHandle::recording();
-    let (b, brx) = spice_session::ConsoleHandle::recording();
+    let (a, mut arx) = session::ConsoleHandle::channel();
+    let (b, mut brx) = session::ConsoleHandle::channel();
     cx.update(|_, app| {
         view.update(app, |s, cx| {
-            s.attach_console(1, id("a"), a);
-            s.attach_console(2, id("b"), b);
+            s.attach_console(1, resource("a"), a);
+            s.attach_console(2, resource("b"), b);
             s.send_mouse_button(1, true);
             cx.notify();
         })
@@ -113,7 +120,7 @@ fn tab_change_releases_keys_and_buttons_on_original_guest(cx: &mut TestAppContex
     });
     cx.update(|_, app| {
         view.update(app, |s, _| {
-            s.set_active(Some(id("b")));
+            s.set_active(Some(resource("b")));
             s.send_mouse_button(1, false);
         })
     });
@@ -134,10 +141,10 @@ fn tab_change_releases_keys_and_buttons_on_original_guest(cx: &mut TestAppContex
 #[gpui::test]
 fn palette_and_details_block_guest_input(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(manager);
-    let (a, rx) = spice_session::ConsoleHandle::recording();
+    let (a, mut rx) = session::ConsoleHandle::channel();
     cx.update(|window, app| {
         view.update(app, |s, cx| {
-            s.attach_console(1, id("a"), a);
+            s.attach_console(1, resource("a"), a);
             let frame = image::Frame::new(image::RgbaImage::new(64, 64));
             s.tabs[0].frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])));
             s.open_palette(window, cx);
@@ -169,7 +176,7 @@ fn remote_menu_waits_for_click_and_manager_can_cancel(cx: &mut TestAppContext) {
     cx.update(|_, app| {
         view.update(app, |s, cx| {
             s.overlay = Overlay::RemoteSwitcher;
-            s.remote = Ok(Arc::new(Remote::Local("unused".into())));
+            s.incus.remote = Ok(Arc::new(Remote::Local("unused".into())));
             cx.notify();
         })
     });
@@ -262,4 +269,1427 @@ async fn operation_and_console_keep_the_original_remote() {
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(job.await.unwrap().is_err_and(|e| e.contains("超时")));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn switching_providers_keeps_sessions_and_never_confuses_remote_names(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let profile = rdp::Profile::new(None, "example.test", "alice", "demo", "test").unwrap();
+    let desk = Resource::Rdp(Arc::new(profile));
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let vm = resource("demo");
+            s.attach_console(1, vm.clone(), session::ConsoleHandle::channel().0);
+            s.attach_console(2, desk.clone(), session::ConsoleHandle::channel().0);
+            s.set_active(Some(desk.clone()));
+            s.activate_remote("another".into(), Err("offline".into()), w, cx);
+            assert_eq!(s.tabs.len(), 2);
+            assert!(s.active.as_ref() == Some(&desk));
+            let other = s.incus_resource(&id("demo"));
+            assert!(!s.is_open(&other));
+            s.attach_console(3, other.clone(), session::ConsoleHandle::channel().0);
+            assert_ne!(vm.element_id("tab"), other.element_id("tab"));
+            s.rekey_remote("mock", Some("renamed"));
+            assert!(!s.is_open(&vm));
+            s.rekey_remote("another", None);
+            assert!(!s.is_open(&other));
+            assert!(s.is_open(&desk));
+            assert!(s.end_session(2));
+            assert!(s.active_tab().unwrap().disconnected.is_some());
+            s.close_tab(&desk);
+            s.attach_console(4, desk.clone(), session::ConsoleHandle::channel().0);
+            assert!(!s.end_session(2));
+            assert!(s.is_open(&desk));
+        })
+    });
+}
+
+#[gpui::test]
+fn rdp_form_is_independent_of_incus_and_does_not_forward_or_save_passwords(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rdp.json");
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut inputs) = session::ConsoleHandle::channel();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.attach_console(1, resource("demo"), handle);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let add = cx.debug_bounds("rdp-add").unwrap().center();
+    cx.simulate_click(add, Default::default());
+    cx.simulate_keystrokes("p c tab a l i c e tab s e c r e t escape");
+    assert!(!path.exists());
+    cx.simulate_keystrokes("cmd-n");
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    cx.simulate_keystrokes("p c tab a l i c e tab s e c r e t tab w i n tab d e v");
+    let save = cx.debug_bounds("rdp-save").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("secret") && !text.contains("password"));
+    assert!(text.contains("alice") && text.contains("pc:3389"));
+    assert!(inputs.try_recv().is_err());
+    cx.simulate_keystrokes("cmd-p d e v");
+    assert!(cx.debug_bounds("choice-win").is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("rdp-remove").is_some());
+    let remove = cx.debug_bounds("rdp-remove").unwrap().center();
+    cx.simulate_click(remove, Default::default());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let confirm = cx.debug_bounds("rdp-remove").unwrap().center();
+    cx.simulate_click(confirm, Default::default());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+}
+
+#[test]
+fn saved_targets_preserve_identity_and_refuse_stale_or_malformed_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rdp.json");
+    let mut profiles = rdp::RdpProvider::open(Some(path.clone()));
+    let mut stale = rdp::RdpProvider::open(Some(path.clone()));
+    let mut p = rdp::Profile::new(None, "pc", "alice", "work", "dev").unwrap();
+    let other = rdp::Profile::new(None, "pc", "domain\\bob", "work", "dev").unwrap();
+    let id = p.id;
+    profiles.update(p.clone(), false).unwrap();
+    assert!(stale.update(other.clone(), false).is_err());
+    profiles.update(other, false).unwrap();
+    p.address = "pc2:3391".into();
+    p.name = "renamed".into();
+    profiles.update(p.clone(), false).unwrap();
+    let read = rdp::RdpProvider::open(Some(path.clone()));
+    assert_eq!(read.items.len(), 2);
+    assert!(read.items.iter().any(|item| item.id == id && item == &p));
+    std::fs::write(&path, "invalid").unwrap();
+    let mut invalid = rdp::RdpProvider::open(Some(path.clone()));
+    assert!(invalid.error.is_some());
+    assert!(invalid.update(p, false).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid");
+}
+
+#[gpui::test]
+fn screenshot_keeps_the_original_guest_frame_and_cancels_cleanly(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("desk");
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, resource("test"), session::ConsoleHandle::channel().0);
+            let bgra =
+                image::RgbaImage::from_raw(2, 1, vec![30, 20, 10, 255, 60, 50, 40, 255]).unwrap();
+            s.tabs[0].frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                image::Frame::new(bgra)
+            ])));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("screenshot").unwrap().center();
+    cx.simulate_click(button, Default::default());
+    cx.run_until_parked();
+    let image = cx.update(|_, app| app.read_from_clipboard().unwrap());
+    let [gpui::ClipboardEntry::Image(png)] = image.entries() else {
+        panic!("expected a clipboard image")
+    };
+    let copied = image::load_from_memory(&png.bytes).unwrap().to_rgba8();
+    assert_eq!(copied.dimensions(), (2, 1));
+    assert_eq!(copied.as_raw(), &[10, 20, 30, 255, 40, 50, 60, 255]);
+    cx.update(|_, app| app.write_to_clipboard(gpui::ClipboardItem::new_string("old".into())));
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().unwrap()),
+        image
+    );
+    cx.update(|_, app| app.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+    let save = cx.debug_bounds("save-screenshot").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| view.read(app).screenshot_task.is_none()));
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("keep")
+    );
+    cx.simulate_keystrokes("cmd-alt-shift-s");
+    cx.update(|_, app| view.update(app, |s, _| s.close_tab(&resource("test"))));
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    cx.run_until_parked();
+    let saved = image::open(path.with_extension("png")).unwrap().to_rgba8();
+    assert_eq!(saved.dimensions(), (2, 1));
+    assert_eq!(saved.as_raw(), &[10, 20, 30, 255, 40, 50, 60, 255]);
+    assert!(cx.update(|_, app| view.read(app).screenshot_task.is_none()));
+}
+
+#[gpui::test]
+fn dynamic_desktop_follows_only_the_visible_rdp_pane(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let (resize, sizes) = tokio::sync::watch::channel(None);
+    let (input, _) = ironrdp_client::rdp::RdpInputSender::channel(4);
+    let desktop = Resource::Rdp(Arc::new(
+        rdp::Profile::new(None, "pc", "a", "", "").unwrap(),
+    ));
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, desktop.clone(), session::ConsoleHandle::channel().0);
+            s.active_tab_mut().unwrap().rdp = Some(rdp_session::Control {
+                resize: Some(resize),
+                clipboard: rdp_clipboard::Clipboard::new(input),
+            });
+            s.attach_console(2, resource("other"), session::ConsoleHandle::channel().0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let initial = sizes.borrow().expect("RDP pane should have a size");
+    cx.simulate_keystrokes("cmd-b");
+    cx.run_until_parked();
+    let wider = sizes.borrow().unwrap();
+    assert!(wider.size.0 > initial.size.0 && wider.size.1 == initial.size.1);
+    cx.simulate_keystrokes("cmd-2");
+    cx.run_until_parked();
+    assert!(sizes.borrow().is_none());
+    cx.simulate_keystrokes("cmd-1");
+    cx.run_until_parked();
+    assert_eq!(*sizes.borrow(), Some(wider));
+}
+
+#[gpui::test]
+fn screenshot_copy_survives_leaving_the_tab_and_ignores_missing_frames(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|window, app| {
+        app.write_to_clipboard(gpui::ClipboardItem::new_string("original".into()));
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "user", "", "").unwrap();
+            let id = Resource::Rdp(Arc::new(profile));
+            s.attach_console(1, id.clone(), session::ConsoleHandle::channel().0);
+            s.screenshot(Screenshot::Copy, window, cx);
+            assert!(s.screenshot_task.is_none());
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("original")
+            );
+            let bgra = image::RgbaImage::from_pixel(1, 1, image::Rgba([8, 42, 77, 255]));
+            s.tabs[0].frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                image::Frame::new(bgra)
+            ])));
+            s.screenshot(Screenshot::Copy, window, cx);
+            s.close_tab(&id);
+        });
+    });
+    cx.run_until_parked();
+    let item = cx.update(|_, app| app.read_from_clipboard().unwrap());
+    let [gpui::ClipboardEntry::Image(image)] = item.entries() else {
+        panic!("expected PNG")
+    };
+    assert_eq!(
+        image::load_from_memory(&image.bytes)
+            .unwrap()
+            .to_rgba8()
+            .as_raw(),
+        &[77, 42, 8, 255]
+    );
+}
+
+#[gpui::test]
+fn remote_copy_is_scoped_to_the_focused_tab(cx: &mut TestAppContext) {
+    use ironrdp_cliprdr::{
+        backend::CliprdrBackend,
+        pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse},
+    };
+    let (_client, mut clipboard) = rdp_clipboard::tests::fixture();
+    let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut inputs) = session::ConsoleHandle::channel();
+    cx.update(|window, app| {
+        window.activate_window();
+        app.write_to_clipboard(gpui::ClipboardItem::new_string("local".into()));
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "user", "", "").unwrap();
+            s.attach_console(1, Resource::Rdp(Arc::new(profile)), handle);
+            let tab = s.active_tab_mut().unwrap();
+            tab.rdp = Some(rdp_session::Control {
+                resize: None,
+                clipboard: clipboard.clone(),
+            });
+            let frame = image::Frame::new(image::RgbaImage::new(2, 1));
+            tab.frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])));
+            s.attach_console(2, resource("other"), session::ConsoleHandle::channel().0);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-c");
+    clipboard.on_remote_copy(&formats);
+    cx.simulate_keystrokes("cmd-2 cmd-1");
+    clipboard.on_format_data_response(FormatDataResponse::new_unicode_string("stale"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("local")
+    );
+    cx.simulate_keystrokes("cmd-c");
+    clipboard.on_remote_copy(&formats);
+    clipboard.on_format_data_response(FormatDataResponse::new_unicode_string("中文\r\n🖥"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("中文\n🖥")
+    );
+    assert!(inputs.try_recv().is_err());
+
+    // Clipboard images go through the same command path as guest text.
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[30, 70, 90, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    cx.simulate_keystrokes("cmd-c");
+    clipboard.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_DIB)]);
+    let dib = ironrdp_cliprdr_format::bitmap::png_to_cf_dib(&png).unwrap();
+    clipboard.on_format_data_response(FormatDataResponse::new_data(dib));
+    cx.run_until_parked();
+    let item = cx.update(|_, app| app.read_from_clipboard().unwrap());
+    let [gpui::ClipboardEntry::Image(img)] = item.entries() else {
+        panic!("expected image");
+    };
+    assert_eq!(
+        image::load_from_memory(&img.bytes)
+            .unwrap()
+            .into_rgba8()
+            .as_raw(),
+        &[30, 70, 90, 255]
+    );
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    assert!(clipboard.is_offering_image());
+    clipboard.on_format_list_response(true);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-2 cmd-1");
+    assert!(!clipboard.is_offering_image());
+
+    // The real key sequence must reach Windows exactly once, even in a
+    // terminal where Ctrl+C interrupts a command without copying anything.
+    let ctrl_c = |cx: &mut gpui::VisualTestContext| {
+        cx.simulate_modifiers_change(gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-c").unwrap(),
+        });
+        cx.simulate_modifiers_change(Default::default());
+    };
+    ctrl_c(cx);
+    assert!(matches!(inputs.try_recv(), Ok(InputEvent::KeyPress(0x1d))));
+    assert!(matches!(inputs.try_recv(), Ok(InputEvent::KeyPress(0x2e))));
+    assert!(matches!(
+        inputs.try_recv(),
+        Ok(InputEvent::KeyRelease(0x2e))
+    ));
+    assert!(matches!(
+        inputs.try_recv(),
+        Ok(InputEvent::KeyRelease(0x1d))
+    ));
+    assert!(inputs.try_recv().is_err());
+    clipboard.on_remote_copy(&formats);
+    clipboard.on_format_data_response(FormatDataResponse::new_unicode_string("physical"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("physical")
+    );
+
+    ctrl_c(cx);
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    clipboard.on_remote_copy(&formats);
+    clipboard.on_format_data_response(FormatDataResponse::new_unicode_string("unrelated"));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().unwrap().text())
+            .as_deref(),
+        Some("physical")
+    );
+}
+
+#[gpui::test]
+fn cancelling_retry_preserves_temporary_desktop_and_replacement_keeps_its_slot(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(manager);
+    // Keep the handshake pending locally so the retry runs the real UI path.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let profile = rdp::Profile::new(None, &address, "alice", "temp", "").unwrap();
+    let desk = Resource::Rdp(Arc::new(profile));
+    let other = Resource::Rdp(Arc::new(
+        rdp::Profile::new(None, "other", "bob", "", "").unwrap(),
+    ));
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            let (handle, _) = session::ConsoleHandle::channel();
+            *handle.failure.lock().unwrap() = Some("lost connection".into());
+            s.attach_console(1, desk.clone(), handle);
+            s.attach_console(2, other.clone(), session::ConsoleHandle::channel().0);
+            assert!(s.end_session(1));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let retry = cx.debug_bounds("rdp-retry").unwrap().center();
+    cx.simulate_click(retry, Default::default());
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    assert!(cx.debug_bounds("rdp-remove").is_none());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("rdp-retry").is_some());
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            assert_eq!(s.tabs.len(), 2);
+            let current = s.active_tab().unwrap();
+            assert!(current.id == desk);
+            assert_eq!(current.disconnected.as_deref(), Some("lost connection"));
+            s.next_session = 2;
+        })
+    });
+    cx.simulate_click(retry, Default::default());
+    cx.simulate_keystrokes("f i x t u r e enter");
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            assert!(matches!(s.overlay, Overlay::None));
+            assert_eq!(s.tabs.len(), 2);
+            assert!(s.tabs[1].id == other);
+            assert!(matches!(&s.tabs[0].id, Resource::Rdp(p) if p.address == address && p.username == "alice"));
+            assert!(!s.end_session(1));
+            assert_eq!(s.active_tab().unwrap().serial, 3);
+            assert!(s.active_tab().unwrap().disconnected.is_none());
+            s.close_tab(&s.tabs[0].id.clone());
+        })
+    });
+}
+
+#[gpui::test]
+fn disconnected_saved_profile_can_retry_but_in_progress_edits_stay_edits(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let profile = rdp::Profile::new(None, "pc", "alice", "saved", "").unwrap();
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.rdp.items.push(profile.clone());
+            s.attach_console(
+                1,
+                Resource::Rdp(Arc::new(profile.clone())),
+                session::ConsoleHandle::channel().0,
+            );
+            s.open_rdp(Some(&profile), None, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-save").is_some());
+    assert!(cx.debug_bounds("rdp-connect").is_none());
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            assert!(s.end_session(1));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-connect").is_none());
+    cx.simulate_keystrokes("escape cmd-p s a v e d enter");
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    assert!(cx.debug_bounds("rdp-remove").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("rdp-retry").is_some());
+}
+
+#[gpui::test]
+fn fullscreen_toolbar_does_not_capture_drags_or_leak_clicks(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut inputs) = session::ConsoleHandle::channel();
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, resource("demo"), handle);
+            let viewport = w.viewport_size();
+            let frame = image::Frame::new(image::RgbaImage::new(
+                f32::from(viewport.width) as u32,
+                f32::from(viewport.height) as u32,
+            ));
+            s.tabs[0].frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])));
+            s.attach_console(2, resource("other"), session::ConsoleHandle::channel().0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let original = cx.update(|_, app| view.read(app).console_layout.get().unwrap().bounds);
+    let enter = cx.debug_bounds("toggle-fullscreen").unwrap().center();
+    cx.simulate_click(enter, Default::default());
+    let viewport = cx.update(|w, app| {
+        assert!(w.is_fullscreen());
+        let size = w.viewport_size();
+        let bounds = view.read(app).console_layout.get().unwrap().bounds;
+        assert_eq!(bounds.size, size);
+        size
+    });
+    assert!(cx.debug_bounds("fullscreen-toolbar").is_some());
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(!cx.update(|_, app| view.read(app).fullscreen.visible));
+
+    let edge = point(viewport.width / 2., px(5.));
+    let center = point(viewport.width / 2., viewport.height / 2.);
+    cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(edge, MouseButton::Left, Default::default());
+    assert!(!cx.update(|_, app| view.read(app).fullscreen.visible));
+    cx.simulate_mouse_up(edge, MouseButton::Left, Default::default());
+    let mut pressed = false;
+    let mut released = false;
+    while let Ok(input) = inputs.try_recv() {
+        if let InputEvent::MouseButton { pressed: down, .. } = input {
+            if down {
+                pressed = true;
+            } else {
+                released = true;
+            }
+        }
+    }
+    assert!(pressed && released);
+    cx.simulate_mouse_move(edge, None, Default::default());
+    let copy = cx.debug_bounds("fullscreen-copy").unwrap().center();
+    cx.simulate_mouse_move(copy, None, Default::default());
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| view.read(app).fullscreen.visible));
+    cx.simulate_click(copy, Default::default());
+    assert!(cx.update(|_, app| matches!(
+        app.read_from_clipboard().unwrap().entries(),
+        [gpui::ClipboardEntry::Image(_)]
+    )));
+    assert!(inputs.try_recv().is_err(), "toolbar leaked pointer input");
+    let cad = cx.debug_bounds("fullscreen-cad").unwrap().center();
+    cx.simulate_click(cad, Default::default());
+    for expected in [0x1d, 0x38, 0xe053] {
+        assert!(matches!(inputs.try_recv(), Ok(InputEvent::KeyPress(key)) if key == expected));
+    }
+    for expected in [0xe053, 0x38, 0x1d] {
+        assert!(matches!(inputs.try_recv(), Ok(InputEvent::KeyRelease(key)) if key == expected));
+    }
+    assert!(inputs.try_recv().is_err());
+    cx.simulate_mouse_move(center, None, Default::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!cx.update(|_, app| view.read(app).fullscreen.visible));
+    cx.simulate_keystrokes("cmd-b");
+    let tabs = cx.debug_bounds("fullscreen-tabs").unwrap().center();
+    cx.simulate_click(tabs, Default::default());
+    let other = cx.debug_bounds("fullscreen-tab-2").unwrap().center();
+    cx.simulate_click(other, Default::default());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_tab().unwrap().serial),
+        2
+    );
+    cx.simulate_keystrokes("cmd-1 cmd-b");
+    let exit = cx.debug_bounds("fullscreen-exit").unwrap().center();
+    cx.simulate_click(exit, Default::default());
+    cx.update(|w, app| {
+        assert!(!w.is_fullscreen());
+        let state = view.read(app);
+        assert!(state.sidebar_visible);
+        assert_eq!(state.console_layout.get().unwrap().bounds, original);
+    });
+}
+
+#[gpui::test]
+fn fullscreen_rdp_resolution_is_temporary_and_menu_dismissal_consumes_input(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = cx.add_window_view(manager);
+    let (resize, sizes) = tokio::sync::watch::channel(None);
+    let (input, _) = ironrdp_client::rdp::RdpInputSender::channel(4);
+    let (handle, mut inputs) = session::ConsoleHandle::channel();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+            s.attach_console(1, Resource::Rdp(Arc::new(profile)), handle);
+            let tab = s.active_tab_mut().unwrap();
+            tab.rdp = Some(rdp_session::Control {
+                resize: Some(resize),
+                clipboard: rdp_clipboard::Clipboard::new(input),
+            });
+            let frame = image::Frame::new(image::RgbaImage::new(320, 200));
+            tab.frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-b");
+    let initial = sizes.borrow().unwrap();
+    cx.simulate_keystrokes("ctrl-cmd-f");
+    assert!(cx.update(|w, _| w.is_fullscreen()));
+    assert_eq!(
+        *sizes.borrow(),
+        cx.update(|w, _| rdp_session::Display::fit(w.viewport_size(), 1.))
+    );
+    let size = cx.debug_bounds("fullscreen-size").unwrap().center();
+    cx.simulate_click(size, Default::default());
+    cx.simulate_keystrokes("a escape");
+    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::None)));
+    assert!(inputs.try_recv().is_err());
+    cx.simulate_keystrokes("cmd-b");
+    cx.simulate_click(size, Default::default());
+    let center =
+        cx.update(|w, _| point(w.viewport_size().width / 2., w.viewport_size().height / 2.));
+    cx.simulate_click(center, Default::default());
+    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::None)));
+    assert!(inputs.try_recv().is_err());
+    cx.simulate_keystrokes("cmd-b");
+    cx.simulate_click(size, Default::default());
+    let hd = cx.debug_bounds("fullscreen-size-hd").unwrap().center();
+    cx.simulate_click(hd, Default::default());
+    assert!(cx.update(|_, app| view.read(app).tabs[0].hidpi));
+    cx.simulate_keystrokes("cmd-b");
+    cx.simulate_click(size, Default::default());
+    let fixed = cx.debug_bounds("fullscreen-size-1080").unwrap().center();
+    cx.simulate_click(fixed, Default::default());
+    assert_eq!(
+        *sizes.borrow(),
+        Some(rdp_session::Display::standard((1920, 1080)))
+    );
+    assert!(inputs.try_recv().is_err());
+    cx.simulate_keystrokes("escape");
+    assert!(matches!(inputs.try_recv(), Ok(InputEvent::KeyPress(1))));
+    cx.simulate_keystrokes("ctrl-cmd-f");
+    assert_eq!(
+        *sizes.borrow(),
+        cx.update(|w, _| rdp_session::Display::fit(
+            gpui::size(px(f32::from(initial.size.0)), px(f32::from(initial.size.1))),
+            w.scale_factor()
+        ))
+    );
+    cx.update(|w, app| {
+        assert!(!w.is_fullscreen());
+        assert!(!view.read(app).sidebar_visible);
+        assert!(view.read(app).tabs[0].fullscreen_size.is_none());
+    });
+    cx.simulate_keystrokes("ctrl-cmd-f");
+    let size = cx.debug_bounds("fullscreen-size").unwrap().center();
+    cx.simulate_click(size, Default::default());
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            assert!(matches!(s.overlay, Overlay::Fullscreen(_)));
+            s.tabs[0].rdp.as_mut().unwrap().resize = None;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::None)));
+    cx.simulate_keystrokes("cmd-w");
+    assert!(!cx.update(|_, app| view.read(app).fullscreen.visible));
+    assert!(cx.debug_bounds("toggle-fullscreen").is_some());
+}
+
+#[gpui::test]
+fn rdp_reconnect_releases_input_and_cancel_rejects_late_frames(cx: &mut TestAppContext) {
+    use rdp_session::{EventNotice as Notice, Quality};
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut input) = session::ConsoleHandle::channel();
+    let frame = || {
+        let pixels = image::Frame::new(image::RgbaImage::new(320, 200));
+        Notice::Frame(Arc::new(RenderImage::new(smallvec::smallvec![pixels])))
+    };
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+            s.attach_console(1, Resource::Rdp(Arc::new(profile)), handle);
+            let (sender, _) = ironrdp_client::rdp::RdpInputSender::channel(4);
+            s.tabs[0].rdp = Some(rdp_session::Control {
+                resize: None,
+                clipboard: rdp_clipboard::Clipboard::new(sender),
+            });
+            assert!(s.apply_rdp_event(1, frame(), w, cx));
+            s.forward_key(0x1d, true);
+            let quality = Quality {
+                fps: Some(20),
+                rtt_ms: Some(42),
+                bandwidth_kbps: None,
+            };
+            assert!(s.apply_rdp_event(1, Notice::Quality(quality), w, cx));
+            assert!(s.pressed_keys.contains(&0x1d));
+            assert_eq!(s.tabs[0].quality, quality);
+            assert!(s.apply_rdp_event(1, Notice::Reconnecting(2), w, cx));
+            assert!(s.pressed_keys.is_empty());
+            assert!(s.tabs[0].frame.is_none());
+            assert_eq!(s.tabs[0].quality, Quality::default());
+            s.forward_key(0x30, true);
+            s.sync_capslock(gpui::Capslock { on: true });
+            assert!(s.apply_rdp_event(1, frame(), w, cx));
+            assert!(s.tabs[0].reconnecting.is_none());
+            assert!(s.tabs[0].frame.is_some());
+            s.attach_console(2, resource("other"), session::ConsoleHandle::channel().0);
+            s.set_active(Some(resource("other")));
+            s.forward_key(0x2a, true);
+            assert!(s.apply_rdp_event(1, Notice::Reconnecting(2), w, cx));
+            assert!(s.pressed_keys.contains(&0x2a));
+            assert_eq!(s.active_tab().unwrap().serial, 2);
+        })
+    });
+    assert!(matches!(input.try_recv(), Ok(InputEvent::KeyPress(0x1d))));
+    assert!(matches!(input.try_recv(), Ok(InputEvent::KeyRelease(0x1d))));
+    assert!(input.try_recv().is_err());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-1");
+    let cancel = cx.debug_bounds("rdp-cancel-resume").unwrap().center();
+    cx.simulate_click(cancel, Default::default());
+    assert!(matches!(input.try_recv(), Ok(InputEvent::Shutdown)));
+    assert!(cx.debug_bounds("rdp-retry").is_some());
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            assert!(!s.apply_rdp_event(1, frame(), w, cx));
+            assert!(!s.end_session(1));
+            assert_eq!(s.tabs[0].disconnected.as_deref(), Some("已取消自动重连"));
+            assert!(s.tabs[0].frame.is_none());
+        })
+    });
+}
+
+#[gpui::test]
+fn rdp_sidebar_favorites_and_history_follow_successful_saved_sessions(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rdp.json");
+    let (view, cx) = cx.add_window_view(manager);
+    let first =
+        rdp::Profile::new(Some(uuid::Uuid::nil()), "first", "alice", "home", "work").unwrap();
+    let second = rdp::Profile::new(None, "second", "bob", "home", "work").unwrap();
+    let star = "favorite-00000000-0000-0000-0000-000000000000";
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.rdp.update(first.clone(), false).unwrap();
+            s.rdp.update(second.clone(), false).unwrap();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let pos = cx.debug_bounds(star).unwrap().center();
+    cx.simulate_click(pos, Default::default());
+    let fav = cx.debug_bounds("rdp-favorites").unwrap().center();
+    cx.simulate_click(fav, Default::default());
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            assert!(matches!(s.overlay, Overlay::None));
+            assert_eq!(s.visible_profiles("").len(), 1);
+            assert_eq!(s.visible_profiles("alice")[0].id, first.id);
+            assert!(s.visible_profiles("bob").is_empty());
+            s.set_vms(
+                (0..15)
+                    .map(|i| Vm {
+                        id: id(&format!("win-{i}")),
+                        state: incus::Status::Running,
+                        location: "".into(),
+                    })
+                    .collect(),
+            );
+            s.open_palette(w, cx);
+            let choices = s.palette_matches();
+            assert!(matches!(&choices[0].id,Resource::Rdp(p) if p.id==first.id));
+            s.dismiss_overlay(w);
+            let temporary = rdp::Profile::new(None, "temp", "t", "", "").unwrap();
+            for (serial, profile) in [(1, first.clone()), (2, temporary), (3, second.clone())] {
+                s.wanted = Some(serial);
+                s.attach_console(
+                    serial,
+                    Resource::Rdp(Arc::new(profile)),
+                    session::ConsoleHandle::channel().0,
+                );
+                let (sender, _) = ironrdp_client::rdp::RdpInputSender::channel(4);
+                s.active_tab_mut().unwrap().rdp = Some(rdp_session::Control {
+                    resize: None,
+                    clipboard: rdp_clipboard::Clipboard::new(sender),
+                });
+                if serial == 1 {
+                    assert!(s.end_session(serial));
+                    continue;
+                }
+                let image = image::Frame::new(image::RgbaImage::new(16, 16));
+                let event = rdp_session::EventNotice::Frame(Arc::new(RenderImage::new(
+                    smallvec::smallvec![image],
+                )));
+                assert!(s.apply_rdp_event(serial, event, w, cx));
+            }
+        })
+    });
+    cx.run_until_parked();
+    let recent = cx.debug_bounds("rdp-recent").unwrap().center();
+    cx.simulate_click(recent, Default::default());
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.rdp.activity.recent, vec![second.id]);
+        assert_eq!(s.visible_profiles("")[0].id, second.id);
+    });
+    for answer in ["取消", "清空"] {
+        let clear = cx.debug_bounds("rdp-clear-recent").unwrap().center();
+        cx.simulate_click(clear, Default::default());
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        let stored = rdp::RdpProvider::open(Some(path.clone()));
+        assert_eq!(stored.activity.recent.is_empty(), answer == "清空");
+        assert!(stored.activity.favorites.contains(&first.id));
+        assert_eq!(stored.items.len(), 2);
+    }
+    assert_eq!(cx.update(|_, app| view.read(app).tabs.len()), 3);
+}
+
+#[gpui::test]
+fn split_routes_only_to_focused_guest_and_releases_drags(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let (a, mut left) = session::ConsoleHandle::channel();
+    let (b, mut right) = session::ConsoleHandle::channel();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, resource("left"), a);
+            s.attach_console(2, resource("right"), b);
+            for t in &mut s.tabs {
+                let frame = image::Frame::new(image::RgbaImage::new(100, 100));
+                t.frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])));
+            }
+            s.attach_console(3, resource("other"), session::ConsoleHandle::channel().0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let toggle = cx.debug_bounds("toggle-split").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    let l = cx.debug_bounds("screen-1").unwrap();
+    let r = cx.debug_bounds("screen-2").unwrap();
+    assert!(l.right() <= r.left() && l.size.width > px(50.));
+    assert_eq!(l.size, r.size);
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.split, Some([1, 2]));
+        assert!(s.tabs[0].handle.budget.is_visible());
+        assert!(s.tabs[1].handle.budget.is_visible());
+        assert!(!s.tabs[2].handle.budget.is_visible());
+    });
+    cx.simulate_mouse_down(l.center(), MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(r.center(), MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(r.center(), MouseButton::Left, Default::default());
+    let mut buttons = Vec::new();
+    while let Ok(input) = left.try_recv() {
+        if let InputEvent::MouseButton { pressed, .. } = input {
+            buttons.push(pressed)
+        }
+    }
+    assert_eq!(buttons, vec![true, false]);
+    assert!(right.try_recv().is_err());
+    cx.simulate_click(r.center(), Default::default());
+    assert!(right.try_recv().is_err());
+    assert_eq!(cx.debug_bounds("screen-2").unwrap(), r);
+    cx.simulate_click(r.center(), Default::default());
+    assert!(matches!(
+        right.try_recv(),
+        Ok(InputEvent::MouseMotion { x: 50, y: 50 })
+    ));
+    assert!(matches!(
+        right.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: true, .. })
+    ));
+    assert!(matches!(
+        right.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: false, .. })
+    ));
+    cx.simulate_keystrokes("a");
+    assert!(matches!(right.try_recv(), Ok(InputEvent::KeyPress(_))));
+    assert!(left.try_recv().is_err());
+    cx.simulate_keystrokes("cmd-3");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.split, Some([1, 3]));
+        assert!(!s.tabs[1].handle.budget.is_visible());
+    });
+    cx.simulate_keystrokes("cmd-w");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.split, None);
+        assert_eq!(s.active_tab().unwrap().serial, 1);
+    });
+    cx.simulate_keystrokes("cmd-d cmd-d");
+    assert!(cx.update(|_, app| view.read(app).split.is_none()));
+}
+
+#[gpui::test]
+fn mouse_input_waits_for_the_displayed_session_and_resolution(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    let frame = |width| {
+        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image::RgbaImage::new(width, 100)
+        )]))
+    };
+    let (second, mut inputs) = session::ConsoleHandle::channel();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, resource("one"), session::ConsoleHandle::channel().0);
+            s.attach_console(2, resource("two"), second);
+            for tab in &mut s.tabs {
+                tab.frame = Some(frame(100));
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let center = cx.debug_bounds("screen-1").unwrap().center();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.set_active(Some(resource("two")));
+            assert!(!s.send_mouse_motion(center));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.active_tab_mut().unwrap().frame = Some(frame(200));
+            assert!(!s.send_mouse_motion(center));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(inputs.try_recv().is_err());
+    assert!(cx.update(|_, app| view.read(app).send_mouse_motion(center)));
+    assert!(matches!(
+        inputs.try_recv(),
+        Ok(InputEvent::MouseMotion { x: 100, y: 50 })
+    ));
+}
+
+#[gpui::test]
+fn titlebar_controls_consume_double_clicks(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            for (serial, name) in [(1, "one"), (2, "two")] {
+                s.attach_console(serial, resource(name), session::ConsoleHandle::channel().0);
+            }
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    // The test platform deliberately panics on zoom. A press that bubbles
+    // through any of these controls would accidentally zoom a native window.
+    for control in ["tab-2", "group-1", "toggle-sidebar"] {
+        let position = cx.debug_bounds(control).unwrap().center();
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 2,
+            modifiers: Default::default(),
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
+    }
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.active_tab().unwrap().serial, 2);
+        assert_eq!(s.collapsed_groups.len(), 1);
+        assert!(!s.sidebar_visible);
+    });
+}
+
+#[gpui::test]
+fn drag_tabs_keeps_groups_and_split_stable(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            for (serial, name) in [(1, "first"), (2, "second"), (3, "third"), (4, "fourth")] {
+                let mut vm = id(name);
+                if serial > 2 {
+                    vm.project = "team".into();
+                }
+                s.attach_console(
+                    serial,
+                    s.incus_resource(&vm),
+                    session::ConsoleHandle::channel().0,
+                );
+            }
+            s.toggle_split(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let start = cx.debug_bounds("tab-1").unwrap().center();
+    let end = cx.debug_bounds("tab-2").unwrap().center();
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(
+        start + point(px(10.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            let order = |s: &Workspace| s.tabs.iter().map(|t| t.serial).collect::<Vec<_>>();
+            assert_eq!(order(s), vec![2, 1, 3, 4]);
+            s.reorder_tab(2, 4);
+            assert_eq!(order(s), vec![3, 4, 2, 1]);
+            s.reorder_tab(1, 3);
+            s.reorder_tab(2, 99);
+            assert_eq!(order(s), vec![2, 1, 3, 4]);
+            assert_eq!(s.split, Some([1, 2]));
+            assert_eq!(s.active_tab().unwrap().serial, 1);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let target = cx.debug_bounds("tab-2").unwrap().center();
+    cx.simulate_click(target, Default::default());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_tab().unwrap().serial),
+        2
+    );
+}
+
+#[gpui::test]
+fn workspace_restores_saved_tabs_without_connecting(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rdp.json");
+    let file = dir.path().join("workspace.json");
+    let saved = rdp::Profile::new(None, "internal", "alice", "saved", "work").unwrap();
+    let temp = rdp::Profile::new(None, "temporary", "bob", "tmp", "work").unwrap();
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.rdp.update(saved.clone(), false).unwrap();
+            s.restore_workspace(true);
+            s.attach_console(
+                1,
+                Resource::Rdp(Arc::new(temp)),
+                session::ConsoleHandle::channel().0,
+            );
+            s.attach_console(
+                2,
+                Resource::Rdp(Arc::new(saved.clone())),
+                session::ConsoleHandle::channel().0,
+            );
+            s.attach_console(3, resource("demo"), session::ConsoleHandle::channel().0);
+            s.set_active(Some(s.tabs[1].id.clone()));
+            s.toggle_split(w, cx);
+            s.sidebar_visible = false;
+            s.save_workspace();
+        })
+    });
+    let data = std::fs::read_to_string(&file).unwrap();
+    for field in [
+        "internal",
+        "alice",
+        "bob",
+        "temporary",
+        "unix://",
+        "credential",
+    ] {
+        assert!(!data.contains(field));
+    }
+    let (other, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        other.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.restore_workspace(true);
+            assert_eq!(s.tabs.len(), 2);
+            assert!(
+                s.tabs
+                    .iter()
+                    .all(|t| t.restored && t.disconnected.is_some() && t.rdp.is_none())
+            );
+            assert_eq!(s.split, Some([1, 2]));
+            assert!(!s.sidebar_visible);
+            assert!(s.connecting.is_empty() && s.wanted.is_none());
+            assert_eq!(s.active_tab().unwrap().serial, 1);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let retry = cx.debug_bounds("rdp-retry").unwrap().center();
+    cx.simulate_click(retry, Default::default());
+    assert!(cx.debug_bounds("rdp-connect").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, app| {
+        other.update(app, |s, cx| {
+            s.attach_console(3, resource("demo"), session::ConsoleHandle::channel().0);
+            assert_eq!(s.tabs.len(), 2);
+            assert_eq!(s.split, Some([1, 3]));
+            assert!(s.tabs[1].handle.budget.is_visible());
+            assert_eq!(s.active_tab().unwrap().serial, 1);
+            s.close_tab(&resource("demo"));
+            assert_eq!(s.split, None);
+            s.rdp.update(saved.clone(), true).unwrap();
+            cx.notify();
+        })
+    });
+    let (last, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        last.update(app, |s, _| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.restore_workspace(true);
+            assert_eq!(s.tabs.len(), 1);
+            assert!(s.split.is_none() && s.active.as_ref() == Some(&resource("demo")));
+            s.save_workspace();
+        })
+    });
+    let changed = std::fs::read(&file).unwrap();
+    cx.update(|_, app| other.update(app, |s, _| s.save_workspace()));
+    assert_eq!(std::fs::read(&file).unwrap(), changed);
+}
+
+#[gpui::test]
+fn workspace_keeps_saved_incus_tabs_when_remote_config_fails(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let path = dir.path().join("rdp.json");
+    let profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.rdp.update(profile.clone(), false).unwrap();
+            s.restore_workspace(true);
+            s.restore_tab(resource("demo"), None);
+            s.restore_tab(Resource::Rdp(Arc::new(profile)), None);
+            s.save_workspace();
+        })
+    });
+    let saved = std::fs::read(&file).unwrap();
+    let (other, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        other.update(app, |s, _| {
+            s.rdp = rdp::RdpProvider::open(Some(path));
+            s.incus.remotes.clear();
+            s.restore_workspace(false);
+            assert_eq!(s.tabs.len(), 1);
+            assert!(matches!(s.tabs[0].id, Resource::Rdp(_)) && s.tabs[0].restored);
+            s.save_workspace();
+        })
+    });
+    assert_eq!(std::fs::read(file).unwrap(), saved);
+}
+
+#[gpui::test]
+fn workspace_skips_reassigned_remote_and_preserves_corruption(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("workspace.json");
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            s.rdp = rdp::RdpProvider::open(Some(dir.path().join("rdp.json")));
+            s.restore_workspace(true);
+            s.attach_console(1, resource("demo"), session::ConsoleHandle::channel().0);
+            s.save_workspace();
+            s.close_tab(&resource("demo"));
+            s.incus.remotes[0].address = "https://different".into();
+            s.restore_workspace(true);
+            assert!(s.tabs.is_empty());
+            std::fs::write(&file, b"{broken").unwrap();
+            s.layout = None;
+            s.restore_workspace(true);
+            s.save_workspace();
+            assert_eq!(std::fs::read(&file).unwrap(), b"{broken");
+        })
+    });
+}
+
+#[gpui::test]
+fn workspace_retry_preserves_pane_and_rejects_late_session_events(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let mut profile = rdp::Profile::new(None, "host", "alice", "office", "old").unwrap();
+            let first = s.restore_tab(Resource::Rdp(Arc::new(profile.clone())), None);
+            let second = s.restore_tab(resource("demo"), None);
+            s.toggle_split(w, cx);
+            profile.group = "new".into();
+            let id = Resource::Rdp(Arc::new(profile));
+            let edited = s.restore_tab(id.clone(), Some(first));
+            assert_eq!(s.split, Some([edited, second]));
+            assert_eq!(s.active_tab().unwrap().serial, edited);
+            assert!(!s.end_session(first));
+            s.next_session += 1;
+            let attempt = s.next_session;
+            s.wanted = Some(attempt);
+            s.attach_or_replace_console(
+                attempt,
+                id,
+                session::ConsoleHandle::channel().0,
+                Some(edited),
+            );
+            assert_eq!(s.split, Some([attempt, second]));
+            assert!(!s.end_session(edited));
+            assert!(!s.active_tab().unwrap().restored);
+            assert!(s.tabs.iter().all(|t| t.handle.budget.is_visible()));
+            s.close_tab(&resource("demo"));
+            assert!(s.split.is_none());
+            s.toggle_split(w, cx);
+            assert!(s.split.is_none());
+        })
+    });
+}
+
+#[gpui::test]
+fn clipboard_file_confirmation_is_bound_to_one_desktop(cx: &mut TestAppContext) {
+    use ironrdp_cliprdr::{
+        backend::CliprdrBackend,
+        pdu::{ClipboardFormat, ClipboardFormatId, ClipboardFormatName, FileDescriptor},
+    };
+    let (_client, mut clipboard) = rdp_clipboard::tests::fixture();
+    clipboard.on_process_negotiated_capabilities(clipboard.client_capabilities());
+    let (view, cx) = cx.add_window_view(manager);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    std::fs::write(&path, "file").unwrap();
+    cx.update(|w, app| {
+        w.activate_window();
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+            s.attach_console(
+                1,
+                Resource::Rdp(Arc::new(profile)),
+                session::ConsoleHandle::channel().0,
+            );
+            let tab = s.active_tab_mut().unwrap();
+            tab.rdp = Some(rdp_session::Control {
+                resize: None,
+                clipboard: clipboard.clone(),
+            });
+            let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+            tab.frame = Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])));
+            s.attach_console(2, resource("other"), session::ConsoleHandle::channel().0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    enum Interruption {
+        None,
+        OtherTab,
+        SwitchBack,
+        Reconnect,
+        Wake,
+        NativeSheet,
+    }
+    use Interruption::{NativeSheet, OtherTab, Reconnect, SwitchBack, Wake};
+    for (answer, interruption) in [
+        ("取消", Interruption::None),
+        ("发送", OtherTab),
+        ("发送", SwitchBack),
+        ("发送", Reconnect),
+        ("发送", Wake),
+        ("发送", NativeSheet),
+    ] {
+        cx.update(|w, app| {
+            view.update(app, |s, cx| {
+                s.paste_local(1, rdp_clipboard::Local::Files(vec![path.clone()]), w, cx);
+            })
+        });
+        cx.run_until_parked();
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert!(title.contains("alice") && detail.contains("sample.txt"));
+        assert!(!clipboard.offering_files());
+        use rdp_session::EventNotice;
+        match interruption {
+            Interruption::None => {}
+            OtherTab => cx.simulate_keystrokes("cmd-2"),
+            SwitchBack => cx.simulate_keystrokes("cmd-2 cmd-1"),
+            NativeSheet => cx.update(|_, app| view.update(app, |s, _| s.release_on_blur())),
+            Wake => cx.update(|w, app| {
+                view.update(app, |s, cx| {
+                    s.apply_rdp_event(1, EventNotice::Wake, w, cx);
+                })
+            }),
+            Reconnect => cx.update(|w, app| {
+                view.update(app, |s, cx| {
+                    let frame = s.tabs[0].frame.clone().unwrap();
+                    s.apply_rdp_event(1, EventNotice::Reconnecting(2), w, cx);
+                    s.apply_rdp_event(1, EventNotice::Frame(frame), w, cx);
+                })
+            }),
+        }
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        assert_eq!(
+            clipboard.offering_files(),
+            answer == "发送" && matches!(interruption, NativeSheet)
+        );
+        if matches!(interruption, OtherTab) {
+            cx.simulate_keystrokes("cmd-1");
+        }
+    }
+    clipboard.on_format_list_response(true);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(180));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).clipboard_progress),
+        Some(rdp_clipboard::Progress::Sending { sent: 0, total: 4 })
+    );
+    let cancel = cx.debug_bounds("cancel-file-transfer").unwrap().center();
+    cx.simulate_click(cancel, Default::default());
+    cx.run_until_parked();
+    assert!(!clipboard.offering_files());
+    assert!(cx.update(|_, app| view.read(app).clipboard_progress.is_none()));
+    // GPUI 0.2.2 retains old debug_bounds in its recycled frames.
+    assert!(
+        cx.update(|_, app| view.update(app, |s, cx| s.render_clipboard_progress(cx).is_none()))
+    );
+    let formats = [ClipboardFormat::new(ClipboardFormatId::new(0xc432))
+        .with_name(ClipboardFormatName::FILE_LIST)];
+    for cancel in [true, false] {
+        cx.simulate_keystrokes("cmd-c");
+        clipboard.on_remote_copy(&formats);
+        clipboard.on_remote_file_list(&[FileDescriptor::new("large").with_file_size(4096)], None);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| view.read(app).clipboard_progress),
+            Some(rdp_clipboard::Progress::Receiving {
+                received: 0,
+                total: Some(4096)
+            })
+        );
+        if cancel {
+            let button = cx.debug_bounds("cancel-file-transfer").unwrap().center();
+            cx.simulate_click(button, Default::default());
+        } else {
+            cx.simulate_keystrokes("cmd-2 cmd-1");
+        }
+        cx.run_until_parked();
+        assert!(!clipboard.receiving());
+        assert!(cx.update(|_, app| view.read(app).clipboard_progress.is_none()));
+        // GPUI 0.2.2 retains old debug_bounds in its recycled frames.
+        assert!(
+            cx.update(|_, app| view.update(app, |s, cx| s.render_clipboard_progress(cx).is_none()))
+        );
+        assert!(cx.update(|_, app| view.read(app).clipboard_files.is_none()));
+    }
+    // Stalled data must release its buffer and allow another transfer.
+    cx.simulate_keystrokes("cmd-c");
+    clipboard.on_remote_copy(&formats);
+    clipboard.on_remote_file_list(&[FileDescriptor::new("stalled").with_file_size(32)], None);
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(clipboard.receiving());
+    cx.executor().advance_clock(Duration::from_secs(121));
+    cx.run_until_parked();
+    assert!(!clipboard.receiving());
+    assert!(cx.update(|_, app| view.read(app).clipboard_progress.is_none()));
+    cx.simulate_keystrokes("cmd-c");
+    clipboard.on_remote_copy(&formats);
+    clipboard.on_remote_file_list(&[FileDescriptor::new("empty.txt").with_file_size(0)], None);
+    cx.run_until_parked();
+    let staged =
+        cx.update(|_, app| view.read(app).clipboard_files.as_ref().unwrap().paths[0].clone());
+    assert!(staged.is_file());
+}
+
+#[gpui::test]
+fn rdp_shortcuts_wheel_drag_and_wake_are_session_scoped(cx: &mut TestAppContext) {
+    use rdp_session::EventNotice;
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut input) = session::ConsoleHandle::channel();
+    let (sender, _) = ironrdp_client::rdp::RdpInputSender::channel(4);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
+            s.attach_console(1, Resource::Rdp(Arc::new(profile)), handle);
+            s.tabs[0].rdp = Some(rdp_session::Control {
+                resize: Some(tokio::sync::watch::channel(None).0),
+                clipboard: rdp_clipboard::Clipboard::new(sender),
+            });
+            let frame = image::Frame::new(image::RgbaImage::new(320, 200));
+            s.apply_rdp_event(
+                1,
+                EventNotice::Frame(Arc::new(RenderImage::new(smallvec::smallvec![frame]))),
+                w,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-quality").is_some());
+    for (key, code) in [
+        ("cmd-a", 0x1e),
+        ("cmd-s", 0x1f),
+        ("cmd-z", 0x2c),
+        ("cmd-y", 0x15),
+        ("cmd-x", 0x2d),
+    ] {
+        cx.simulate_keystrokes(key);
+        assert!(matches!(input.try_recv(), Ok(InputEvent::KeyPress(0x1d))));
+        assert!(matches!(input.try_recv(),Ok(InputEvent::KeyPress(k)) if k==code));
+        assert!(matches!(input.try_recv(),Ok(InputEvent::KeyRelease(k)) if k==code));
+        assert!(matches!(input.try_recv(), Ok(InputEvent::KeyRelease(0x1d))));
+    }
+    cx.simulate_keystrokes("cmd-enter");
+    assert!(matches!(input.try_recv(), Ok(InputEvent::KeyPress(0xe05b))));
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::KeyRelease(0xe05b))
+    ));
+    let center = cx.debug_bounds("screen-1").unwrap().center();
+    cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(
+        center + point(px(30.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseMotion { x: 160, .. })
+    ));
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: true, .. })
+    ));
+    assert!(matches!(input.try_recv(),Ok(InputEvent::MouseMotion{x,..}) if x>160));
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: false, .. })
+    ));
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            let scroll = gpui::ScrollWheelEvent {
+                delta: gpui::ScrollDelta::Pixels(point(px(-SCROLL_NOTCH / 2.), px(0.))),
+                ..Default::default()
+            };
+            s.send_mouse_scroll(&scroll);
+            assert!(input.try_recv().is_err());
+            s.send_mouse_scroll(&scroll);
+            assert!(matches!(
+                input.try_recv(),
+                Ok(InputEvent::HorizontalScroll { right: true })
+            ));
+            s.forward_key(0x1d, true);
+            s.send_ctrl_alt_del();
+            assert!(s.pressed_keys.contains(&0x1d));
+            for code in [0x1d, 0x38, 0xe053] {
+                assert!(matches!(input.try_recv(),Ok(InputEvent::KeyPress(k)) if k == code));
+            }
+            for code in [0xe053, 0x38] {
+                assert!(matches!(input.try_recv(),Ok(InputEvent::KeyRelease(k)) if k == code));
+            }
+            assert!(input.try_recv().is_err());
+            s.apply_rdp_event(1, EventNotice::Wake, w, cx);
+            assert!(matches!(input.try_recv(), Ok(InputEvent::KeyRelease(0x1d))));
+            assert!(s.tabs[0].frame.is_some());
+            s.apply_rdp_event(1, EventNotice::Reconnecting(2), w, cx);
+            let generation = s.clipboard_generation;
+            s.apply_rdp_event(1, EventNotice::Reconnecting(1), w, cx);
+            assert_eq!(s.tabs[0].reconnecting, Some(1));
+            assert_eq!(s.clipboard_generation, generation);
+        })
+    });
+    cx.simulate_keystrokes("cmd-enter cmd-z");
+    assert!(input.try_recv().is_err());
 }

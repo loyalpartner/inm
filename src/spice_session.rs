@@ -31,47 +31,20 @@ use spice_client_glib::{
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::runtime::Runtime;
+
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::Message;
 
-/// SPICE_MOUSE_MODE_* (spice-protocol enums.h).
-const MOUSE_MODE_SERVER: i32 = 1;
-const MOUSE_MODE_CLIENT: i32 = 2;
-
-/// How often a changed surface is turned into a frame.
-///
-/// A rate cap, not just coalescing of spice-gtk's per-draw damage events:
-/// every new frame is a distinct `RenderImage`, so the renderer uploads a
-/// full-screen texture for it, while repaints *between* frames reuse the
-/// cached one for free.
-///
-/// 60 matches the display; `INM_FPS` lowers it for hardware that cannot keep
-/// up with a full-screen texture upload per frame.
-fn frame_interval() -> Duration {
-    static CACHED: OnceLock<Duration> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let fps: u64 = std::env::var("INM_FPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60);
-        Duration::from_millis(1000 / fps.clamp(1, 120))
-    })
-}
-
-/// Background tokio runtime used for talking to the Incus daemon (HTTP,
-/// websockets, the local proxy socket). (SPICE sessions run on the GLib
-/// thread, not here.)
-pub fn runtime() -> &'static Runtime {
-    static RT: OnceLock<Runtime> = OnceLock::new();
-    RT.get_or_init(|| Runtime::new().expect("failed to start tokio runtime"))
-}
+use crate::session::{
+    ConsoleHandle, FrameBudget, InputEvent, MOUSE_MODE_CLIENT, MOUSE_MODE_SERVER, frame_interval,
+    runtime,
+};
 
 pub enum StartError {
     AlreadyConnected,
@@ -84,137 +57,6 @@ impl StartError {
             StartError::AlreadyConnected => "该虚拟机已有一个残留的控制台会话".to_string(),
             StartError::Message(m) => m.clone(),
         }
-    }
-}
-
-/// Input events sent from the UI thread into the SPICE session.
-pub enum InputEvent {
-    MouseMotion {
-        x: i32,
-        y: i32,
-    },
-    MouseButton {
-        button: i32,
-        pressed: bool,
-    },
-    /// SPICE has no continuous wheel; each notch is a press+release of
-    /// button 4 (up) or 5 (down), the X11 wheel-button convention.
-    MouseScroll {
-        button: i32,
-    },
-    KeyPress(u32),
-    KeyRelease(u32),
-    Shutdown,
-}
-
-/// The two flags that pace frame production, kept together because they are
-/// only ever correct when reasoned about as a pair.
-///
-/// Producing a frame is a ~4MB surface conversion plus a full-screen texture
-/// upload, so it happens only when the console is on screen *and* the UI is
-/// not still holding the last frame. `in_flight` is the half that bites: it
-/// is set by the producer and cleared by the UI, which means a frame that
-/// reaches the UI without provoking a repaint leaves it set forever and the
-/// producer never builds another — a permanently black console.
-#[derive(Clone)]
-pub struct FrameBudget {
-    /// Whether this console is the one on screen.
-    visible: Arc<AtomicBool>,
-    /// Set when a frame has been handed to the UI and not yet painted.
-    in_flight: Arc<AtomicBool>,
-}
-
-impl FrameBudget {
-    /// A console starts visible: it is opened because the user wants to see it.
-    fn new() -> Self {
-        Self {
-            visible: Arc::new(AtomicBool::new(true)),
-            in_flight: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Whether the producer may build a frame right now.
-    fn may_produce(&self) -> bool {
-        self.visible.load(Ordering::Relaxed) && !self.in_flight.load(Ordering::Relaxed)
-    }
-
-    /// A frame has been handed over and is not painted yet.
-    fn took_frame(&self) {
-        self.in_flight.store(true, Ordering::Relaxed);
-    }
-
-    /// The UI has painted what it was given.
-    fn painted(&self) {
-        self.in_flight.store(false, Ordering::Relaxed);
-    }
-
-    /// Hidden consoles stop converting: a 1280x800 surface would otherwise
-    /// cost that copy up to 60 times a second for pixels nobody sees.
-    ///
-    /// Coming back on screen also cancels any outstanding debt — whatever the
-    /// UI was still owed a paint for is stale now, and leaving `in_flight` set
-    /// would stop the producer from building the fresh frame this console is
-    /// about to need.
-    fn set_visible(&self, visible: bool) {
-        if visible {
-            self.painted();
-        }
-        self.visible.store(visible, Ordering::Relaxed);
-    }
-}
-
-pub struct ConsoleHandle {
-    input: std_mpsc::Sender<InputEvent>,
-    budget: FrameBudget,
-    /// Live pointer mode, so the UI can tell absolute from relative.
-    mouse_mode: Arc<AtomicI32>,
-    _proxy: Option<ConsoleProxy>,
-    failure: Arc<Mutex<Option<String>>>,
-}
-
-impl ConsoleHandle {
-    #[cfg(test)]
-    pub fn recording() -> (Self, std_mpsc::Receiver<InputEvent>) {
-        let (input, rx) = std_mpsc::channel();
-        (
-            Self {
-                input,
-                budget: FrameBudget::new(),
-                mouse_mode: Arc::new(AtomicI32::new(MOUSE_MODE_CLIENT)),
-                _proxy: None,
-                failure: Arc::default(),
-            },
-            rx,
-        )
-    }
-
-    pub fn failure(&self) -> Option<String> {
-        self.failure.lock().unwrap().clone()
-    }
-    pub fn send_input(&self, event: InputEvent) {
-        let _ = self.input.send(event);
-    }
-
-    /// Called once the UI has painted the frame it was given, releasing the
-    /// producer to build the next one.
-    pub fn frame_painted(&self) {
-        self.budget.painted();
-    }
-
-    pub fn set_visible(&self, visible: bool) {
-        self.budget.set_visible(visible);
-    }
-
-    /// True once the guest agent has enabled absolute pointer positioning.
-    pub fn absolute_pointer(&self) -> bool {
-        self.mouse_mode.load(Ordering::Relaxed) == MOUSE_MODE_CLIENT
-    }
-
-    /// Ask the SPICE session to shut down, then tear the tunnel down by
-    /// dropping the proxy.
-    pub fn stop(self) {
-        let _ = self.input.send(InputEvent::Shutdown);
-        // `_proxy`'s `Drop` does the rest.
     }
 }
 
@@ -239,7 +81,7 @@ impl Drop for SocketFile {
 /// drain, the per-channel pumps and the socket file running, and the daemon
 /// went on considering the console attached — so the next attempt to open it
 /// hit `AlreadyConnected` and forced the user through "强制接管".
-struct ConsoleProxy {
+pub(crate) struct ConsoleProxy {
     data_task: JoinHandle<()>,
     control_task: JoinHandle<()>,
     /// Dropped last, after the tasks that use it are aborted.
@@ -477,7 +319,7 @@ struct SessionRequest {
     budget: FrameBudget,
     mouse_mode: Arc<AtomicI32>,
     frames: mpsc::UnboundedSender<Arc<RenderImage>>,
-    inputs: std_mpsc::Receiver<InputEvent>,
+    inputs: tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
     failure: Arc<Mutex<Option<String>>>,
     ready: std_mpsc::Sender<Result<(), String>>,
 }
@@ -627,7 +469,7 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
 
     // Input pump. Owns the session, so dropping this source disconnects.
     {
-        let inputs_rx = req.inputs;
+        let mut inputs_rx = req.inputs;
         let alive = alive.clone();
         let mut last_pos: Option<(i32, i32)> = None;
         // Bitmask of currently-held SPICE_MOUSE_BUTTON_MASK_* bits. Motion and
@@ -649,7 +491,8 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
 
             loop {
                 match inputs_rx.try_recv() {
-                    Ok(InputEvent::Shutdown) | Err(std_mpsc::TryRecvError::Disconnected) => {
+                    Ok(InputEvent::Shutdown)
+                    | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                         alive.set(false);
                         session.disconnect();
                         return glib::ControlFlow::Break;
@@ -663,7 +506,7 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
                         }
                         actions.push(other);
                     }
-                    Err(std_mpsc::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 }
             }
             if let Some((x, y)) = pending_motion {
@@ -700,6 +543,7 @@ fn build_session(req: SessionRequest) -> Result<(), String> {
                             button_state &= !button_mask(button);
                             inputs.button_release(button, button_state);
                         }
+                        InputEvent::HorizontalScroll { .. } => {}
                         InputEvent::KeyPress(code) => inputs.key_press(code),
                         InputEvent::KeyRelease(code) => inputs.key_release(code),
                         InputEvent::Shutdown => unreachable!(),
@@ -751,7 +595,7 @@ pub async fn start_console(
     let (proxy, socket) = spawn_incus_console(remote, &id, force, Arc::clone(&failure)).await?;
 
     let (frame_tx, frame_rx) = mpsc::unbounded();
-    let (input_tx, input_rx) = std_mpsc::channel();
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = std_mpsc::channel();
     let mouse_mode = Arc::new(AtomicI32::new(MOUSE_MODE_SERVER));
     let budget = FrameBudget::new();
@@ -790,73 +634,4 @@ pub async fn start_console(
         },
         frame_rx,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FrameBudget;
-
-    #[test]
-    fn a_fresh_console_may_produce_immediately() {
-        assert!(FrameBudget::new().may_produce());
-    }
-
-    #[test]
-    fn a_frame_in_flight_blocks_the_next_one_until_it_is_painted() {
-        let budget = FrameBudget::new();
-        budget.took_frame();
-        assert!(!budget.may_produce(), "还欠一次绘制时不该再产帧");
-        budget.painted();
-        assert!(budget.may_produce());
-    }
-
-    #[test]
-    fn a_hidden_console_produces_nothing() {
-        let budget = FrameBudget::new();
-        budget.set_visible(false);
-        assert!(!budget.may_produce());
-    }
-
-    /// The black-console regression.
-    ///
-    /// A frame that reached the UI without provoking a repaint left
-    /// `in_flight` set with nothing able to clear it, so the producer stopped
-    /// for good. Coming back on screen has to cancel that debt — otherwise
-    /// the console stays black even once it is the tab being looked at.
-    #[test]
-    fn becoming_visible_again_clears_a_frame_that_was_never_painted() {
-        let budget = FrameBudget::new();
-        budget.took_frame();
-        budget.set_visible(false);
-        budget.set_visible(true);
-        assert!(
-            budget.may_produce(),
-            "重新显示后必须能继续产帧，否则控制台永远黑屏"
-        );
-    }
-
-    #[test]
-    fn hiding_does_not_forgive_an_unpainted_frame() {
-        // Only *becoming visible* cancels the debt; going away must not, or a
-        // frame the UI is genuinely still holding would be double-counted.
-        let budget = FrameBudget::new();
-        budget.took_frame();
-        budget.set_visible(false);
-        budget.set_visible(true);
-        budget.took_frame();
-        assert!(!budget.may_produce());
-    }
-
-    /// Both halves are `Arc`, so the producer's clone and the UI's clone have
-    /// to be looking at the same flags — a `#[derive(Clone)]` that deep-copied
-    /// them would make every test above pass and the app still hang.
-    #[test]
-    fn clones_share_state() {
-        let producer = FrameBudget::new();
-        let ui = producer.clone();
-        producer.took_frame();
-        assert!(!ui.may_produce());
-        ui.painted();
-        assert!(producer.may_produce());
-    }
 }

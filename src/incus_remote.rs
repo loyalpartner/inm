@@ -143,13 +143,9 @@ fn resolve_named(remote_name: &str) -> Result<Remote, String> {
         .next()
         .ok_or_else(|| format!("{} 是空文件", pinned_cert_path.display()))?;
 
-    // `ClientConfig::builder()` picks a crypto backend from a single
-    // process-wide default, which panics as ambiguous once more than one
-    // provider feature is compiled in — and something else in this binary's
-    // dependency graph already pulls in `aws-lc-rs` alongside the `ring`
-    // feature this crate asks for. Naming the provider explicitly sidesteps
-    // that entirely instead of relying on install-order or global state.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Choose explicitly: the RDP and HTTP dependencies can enable multiple
+    // rustls providers, making an inferred process-wide default ambiguous.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = PinnedCertVerifier {
         pinned: pinned_cert,
         algs: provider.signature_verification_algorithms,

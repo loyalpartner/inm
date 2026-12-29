@@ -1,8 +1,8 @@
 # inm
 
-A native manager for [Incus](https://linuxcontainers.org/incus/) virtual
-machines — macOS and Linux — with the SPICE console rendered **inside the
-app**, no `remote-viewer` window, no browser.
+A native macOS and Linux workspace for [Incus](https://linuxcontainers.org/incus/)
+virtual machines and Windows Remote Desktop. SPICE and RDP sessions open
+in tabs inside the app.
 
 ![demo](docs/demo.gif)
 
@@ -22,10 +22,28 @@ switching back is instant.
   someone else creates, starts or stops shows up as it happens rather than on
   the next poll.
 - **Tab groups** — tabs are grouped by project the way Chrome groups tabs, with
-  a stable colour per project and collapsible groups.
+  a stable colour per project and collapsible groups. Drag a tab onto another
+  in the same group to reorder it. Dropping across groups moves the whole group.
+- **Split view** — open two tabs, then press `⌘D` or click **分屏**. Both
+  desktops stay live. The first click on the other side switches focus.
+  Keyboard input, clipboard actions and screenshots follow the focused pane.
+  Press `⌘D` again to keep that pane in view.
+- **Workspace restore** — on normal exit, inm remembers the order of saved
+  desktops and Incus consoles, the selected tab, split view and sidebar visibility.
+  Click **连接** to sign in again. Temporary RDP sessions are skipped.
 - **Embedded console** — the guest screen is decoded by spice-gtk and painted
   directly into the window; mouse and keyboard are forwarded to the guest.
-- **Quick open** — `⌘P` to jump to any VM by name or project.
+- **Quick open** — `⌘P` to search the current Incus inventory and saved RDP connections.
+- **Fullscreen** — click **全屏** or press `⌃⌘F` in a console. Move the
+  pointer to the top center or press `⌘B` to show the floating toolbar.
+  Switch sessions, take screenshots, send Ctrl+Alt+Del, or exit fullscreen
+  from the toolbar. `⌘F` opens quick search in fullscreen. Escape closes an
+  open menu and otherwise reaches the guest during an active session.
+- **Screenshots** — click **截图复制** or press `⌘⇧S` to put the current SPICE
+  or RDP frame on the local clipboard as a full-resolution PNG. To save a
+  file, choose **另存为…** or press `⌘⌥⇧S`. Neither action includes window
+  controls, other tabs or local dialogs. Linux image copy requires `wl-copy`
+  (Wayland) or `xclip` (X11).
 - **Right-click a VM** — open its console, start it, rename it (stopped VMs
   only), or see details: location/cluster member, architecture, profiles,
   CPU/memory limits, live memory usage, and per-interface IPv4 addresses.
@@ -46,11 +64,94 @@ switching back is instant.
   characters instead of a composition candidate window; whatever input source
   you were using is restored when you switch away.
 
+## Windows Remote Desktop
+
+Choose **RDP · 远程桌面 → ＋ 连接** or press `⌘N`. Enter the machine name or
+IP address, Windows account and password. A port is optional (default 3389).
+Examples include `desktop.example.test`, `192.0.2.10:3390` and `[2001:db8::1]:3389`.
+Accounts can include a domain, e.g. `DEV\alice`. The client connects directly
+to the Windows host over the network. No Incus server or CLI is needed for RDP.
+
+- **连接** opens a temporary connection. **保存** stores the address, account,
+  optional label and group. **保存并连接** does both.
+- Click **☆** beside a saved desktop to add it to **收藏**. **最近** lists
+  the last ten distinct saved profiles that delivered a desktop frame.
+  Temporary connections and failed logins stay out of this list. **清空**
+  clears recent entries after confirmation and keeps favorites and open tabs.
+  Quick open (`⌘P`) prioritizes favorites and recently used desktops.
+- On macOS, check **保存配置时将密码存入 macOS 钥匙串** and save to remember
+  the password. Leave the password field empty next time to use the saved
+  credential. Uncheck the option and save to forget it. A different host,
+  port or account requires a new password. The JSON file contains only a
+  reference to the credential. Temporary connections never store passwords.
+- Edit a saved profile with **编辑**. Changes take effect on the next connection.
+  Removing a profile leaves its open tab intact.
+- The RDP desktop follows the visible console pane in logical pixels after
+  300 ms of idle time. On a server without working Display Control, IronRDP
+  can reconnect once at the new size. Further changes scale the image locally.
+- On RDP servers with dynamic resizing, click the resolution in the fullscreen
+  toolbar to request 720p, 1080p, 1440p, or **跟随窗口**. Each tab remembers
+  fixed size until you exit fullscreen. The toolbar shows the received frame size.
+- On a high-DPI screen, enable **高清** in the status bar, or choose
+  **跟随窗口 · 高清** in fullscreen. This tab will request up to 2× resolution
+  and matching Windows scaling, with a maximum dimension of 4096 pixels.
+  Windows controls whether the requested scaling takes effect.
+- With the Windows desktop focused, use `⌘Enter` for the Windows key.
+  `⌘A`, `⌘X`, `⌘S`, `⌘Z` and `⌘Y` send the corresponding Ctrl shortcuts.
+  Horizontal scrolling and drag release positions are forwarded to RDP.
+- In the focused RDP desktop, press `⌘C` or `Ctrl+C` to copy text, images
+  or files to your computer. Press `⌘V` to paste into Windows. Physical
+  `Ctrl+C` still reaches Windows terminals. Menu copies stay remote.
+- Clipboard redirection must be enabled on the server. Text is limited to
+  1 MiB. Images use PNG or Windows bitmaps with a 32 MiB transfer limit.
+  Use **截图复制** to paste a screenshot into another Windows session.
+- For files, copy in Finder, focus the destination folder in Windows Explorer,
+  press `⌘V`, then confirm the destination and selection. Keep the session
+  focused until the transfer finishes. For longer transfers, the bottom-right
+  panel shows byte progress and a **取消传输** button. Sending progress counts
+  unique bytes served to Windows. Check the destination folder for the final
+  result, especially after cancellation. Copy up to 32 regular files totaling
+  64 MiB per operation. Folders and symbolic links are unsupported.
+- When copying from Explorer, wait for the notice before pasting in Finder.
+  The app keeps the last downloaded batch in a temporary directory until
+  another batch replaces it or the window closes. File transfer requires
+  server support for clipboard file streaming. Linux uses `wl-clipboard`
+  on Wayland or `xclip` on X11 for file URLs.
+- IronRDP requires NLA. If the certificate
+  cannot be verified, check its SHA-256 fingerprint with the administrator
+  before granting trust for that connection only. Escape rejects the prompt.
+- The RDP status bar and wide fullscreen toolbar show the number of frames
+  delivered to the UI per second. An idle desktop can show 0 fps. Average RTT
+  and estimated bandwidth appear only when the server reports them. Readings
+  expire after 15 seconds. A gray dot indicates that RTT is unavailable.
+- If an established desktop loses transport and the server issued a resume
+  cookie, IronRDP can make one automatic attempt, with a 60-second cooldown
+  between attempts. After delays of 2, 4 and 8 seconds, the client checks TCP
+  reachability until the original endpoint responds. Only then does it try
+  to resume. Choose **取消重连** to stop and keep the tab. After sleep, the
+  client releases held inputs and syncs known keyboard indicators.
+  Reconnection validates TLS again. A trust exception is scoped to the same
+  open session, endpoint, certificate and validation error. It never reads
+  credentials again from Keychain.
+- To retry a disconnected session, choose **重新连接** in its tab or select
+  the saved profile. Cancelling keeps the tab and the last error. A new attempt
+  reuses the tab position when the group stays the same.
+- Closing a tab disconnects the client. It does not request Windows logoff.
+  Audio, drive mapping and gateway connections are outside its scope.
+
+Profiles live in `$XDG_CONFIG_HOME/inm/rdp.json` when that variable is an
+absolute path. Otherwise the defaults are `~/Library/Application Support/inm/rdp.json`
+on macOS and `~/.config/inm/rdp.json` on Linux. The adjacent
+`rdp-activity.json` stores only profile IDs for favorites and recent connections.
+`workspace.json` in the same directory stores the layout, saved RDP profile IDs
+and Incus remote, project and VM names with a digest of the remote address.
+It contains no passwords, screen contents or clipboard data.
+
 ## Managing remotes
 
 ![Incus remote management with sample servers](docs/remotes.png)
 
-**切换** switches this window and closes the previous server's console tabs.
+**切换** changes the Incus inventory shown in the sidebar. Existing tabs stay connected.
 **设为默认** changes the default for the Incus CLI and future launches of inm.
 To remove a server, first switch away and make sure another server is the default.
 The confirmation removes the local remote registration and leaves its VMs intact.
@@ -104,6 +205,7 @@ Incus daemon REST API  ──►  data + control websockets  ──►  libspice
 
 ## Requirements
 
+The app still links against spice-gtk even when used only for RDP.
 Install the Incus CLI to manage remote registrations. You can add a server
 from the sidebar or reuse an existing configuration.
 

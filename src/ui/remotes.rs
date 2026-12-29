@@ -1,9 +1,9 @@
 //! Incus remote management. Ordinary switching is local to this window.
 //! Only the explicit "设为默认" action changes the CLI default.
 use crate::{
-    IncusManager, Overlay, incus_remote,
+    Overlay, Workspace, incus_remote,
     remote_command::{Action, Change},
-    spice_session, theme,
+    theme,
 };
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -19,13 +19,13 @@ pub(crate) struct RemoteManager {
     notice: Option<String>,
 }
 
-fn button(
+pub(super) fn button(
     id: impl Into<SharedString>,
     label: &'static str,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
-    let primary = id == "add-remote" || id == "remote-save";
+    let primary = id == "add-remote" || id == "remote-save" || id == "rdp-connect";
     div()
         .debug_selector(|| id.to_string())
         .id(id)
@@ -61,12 +61,12 @@ fn button(
         .child(label)
 }
 
-impl IncusManager {
+impl Workspace {
     pub(crate) fn open_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_input();
         let mut manager = RemoteManager::default();
         match incus_remote::list_remotes() {
-            Ok(entries) => self.remotes = entries,
+            Ok(entries) => self.incus.remotes = entries,
             Err(e) => manager.error = Some(e),
         }
         self.overlay = Overlay::Remotes(Box::new(manager));
@@ -80,6 +80,7 @@ impl IncusManager {
         };
         let value = match action {
             Action::Address => self
+                .incus
                 .remotes
                 .iter()
                 .find(|e| e.name == name)
@@ -182,7 +183,7 @@ impl IncusManager {
         let Some(change) = m.form.take() else {
             return;
         };
-        if let Err(e) = change.validate(&self.remotes, &self.current_remote) {
+        if let Err(e) = change.validate(&self.incus.remotes, &self.incus.current_remote) {
             m.error = Some(e);
             m.form = Some(change);
             cx.notify();
@@ -192,7 +193,7 @@ impl IncusManager {
         m.error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = spice_session::runtime()
+            let result = crate::session::runtime()
                 .spawn(async move {
                     let result = change.run().await;
                     (change, result)
@@ -215,12 +216,17 @@ impl IncusManager {
                 }
                 m.notice = Some(format!("{} · {}已完成", change.name, change.action.label()));
                 match incus_remote::list_remotes() {
-                    Ok(entries) => state.remotes = entries,
+                    Ok(entries) => state.incus.remotes = entries,
                     Err(e) => m.error = Some(e),
                 }
-                if state.current_remote == change.name {
+                match change.action {
+                    Action::Rename => state.rekey_remote(&change.name, Some(&change.value)),
+                    Action::Address | Action::Remove => state.rekey_remote(&change.name, None),
+                    _ => {}
+                }
+                if state.incus.current_remote == change.name {
                     match change.action {
-                        Action::Rename => state.current_remote = change.value.into(),
+                        Action::Rename => state.incus.current_remote = change.value.into(),
                         Action::Address | Action::Add => {
                             let remote = incus_remote::resolve(&change.name);
                             state.activate_remote(change.name.into(), remote, window, cx);
@@ -332,9 +338,7 @@ impl IncusManager {
                     "粘贴 Incus 信任令牌，或填写已信任的 HTTPS 地址。令牌将作为 CLI 参数传递，可能短暂出现在进程列表中。"
                 }
                 Action::Rename => "请输入新的远端名称。此修改也会影响 Incus CLI。",
-                Action::Address => {
-                    "修改地址会保留原有证书校验。修改当前远端时将关闭其所有控制台并重新连接。"
-                }
+                Action::Address => "修改地址会保留原有证书校验。已打开的控制台继续连接原服务器。",
                 Action::Default => {
                     "将修改 Incus CLI 及下次启动 inm 时的默认远端，本次连接保持不变。"
                 }
@@ -427,7 +431,7 @@ impl IncusManager {
                             )),
                         ),
                 )
-                .when(self.remotes.is_empty(), |panel| {
+                .when(self.incus.remotes.is_empty(), |panel| {
                     panel.child(
                         div()
                             .py_4()
@@ -442,8 +446,8 @@ impl IncusManager {
                         .flex_col()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .children(self.remotes.iter().map(|entry| {
-                            let active = self.current_remote == entry.name;
+                        .children(self.incus.remotes.iter().map(|entry| {
+                            let active = self.incus.current_remote == entry.name;
                             let name = entry.name.clone();
                             let badge = |label: &'static str, color| {
                                 div()
@@ -495,7 +499,7 @@ impl IncusManager {
                                                 .child(entry.address.clone()),
                                         ),
                                 );
-                            if !active || self.remote.is_err() {
+                            if !active || self.incus.remote.is_err() {
                                 row = row.child(
                                     button(format!("select-{name}"), "切换", false).on_click(
                                         cx.listener(move |s, _, w, cx| {

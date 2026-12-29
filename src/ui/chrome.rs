@@ -1,7 +1,8 @@
 //! The persistent window furniture: the sidebar's project tree, the tab bar
 //! that doubles as the titlebar, and the status strip along the bottom.
 
-use gpui::Context;
+use crate::Screenshot;
+use gpui::{AppContext, Context};
 use gpui::{
     InteractiveElement, IntoElement, MouseButton as GpuiMouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -10,15 +11,34 @@ use gpui::{
 use gpui::rgb;
 
 use super::{element_id, status_dot};
-use crate::{IncusManager, Overlay, PowerAction, Severity, theme, toggle_collapsed};
+use crate::{Overlay, PowerAction, Severity, Workspace, theme, toggle_collapsed};
 
-impl IncusManager {
+#[derive(Clone)]
+struct TabDrag {
+    serial: u64,
+    name: SharedString,
+}
+
+impl gpui::Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .px_3()
+            .py_1()
+            .bg(theme::selected())
+            .text_sm()
+            .text_color(theme::text())
+            .child(self.name.clone())
+    }
+}
+
+impl Workspace {
     pub(crate) fn render_sidebar(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let total = self.vms.len();
+        let total = self.incus.vms.len();
         let filtering = !self.filter.is_empty();
 
         div()
@@ -50,7 +70,7 @@ impl IncusManager {
                             .text_xs()
                             .text_color(theme::dim())
                             .hover(|s| s.text_color(theme::text()))
-                            .child(format!("{} ▾", self.current_remote))
+                            .min_w_0().truncate().child(format!("Incus · {} ▾", self.incus.current_remote))
                             .on_click(cx.listener(|state, _, _, cx| {
                                 state.release_input();
                                 state.overlay = match state.overlay {
@@ -117,12 +137,15 @@ impl IncusManager {
                     .id("vm-tree")
                     .flex()
                     .flex_col()
-                    .flex_1()
+                    .pb_2()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(self.grouped.iter().map(|(project, vms)| {
+                    .children(self.messages.iter().filter(|m| m.severity == Severity::ListError).map(|m| {
+                        div().px_3().py_1().text_xs().text_color(theme::danger()).child(m.text.clone())
+                    }))
+                    .children(self.incus.grouped.iter().map(|(project, vms)| {
                         // A search implicitly expands, otherwise hits stay hidden.
-                        let collapsed = !filtering && self.collapsed.contains(project);
+                        let collapsed = !filtering && self.incus.collapsed.contains(project);
                         let project_for_click = project.clone();
 
                         div()
@@ -161,15 +184,16 @@ impl IncusManager {
                                             .child(format!("{}", vms.len())),
                                     )
                                     .on_click(cx.listener(move |state, _, _, cx| {
-                                        toggle_collapsed(&mut state.collapsed, &project_for_click);
+                                        toggle_collapsed(&mut state.incus.collapsed, &project_for_click);
                                         cx.notify();
                                     })),
                             )
                             .when(!collapsed, |el| {
                                 el.children(vms.iter().map(|vm| {
-                                    let is_active = self.active.as_ref() == Some(&vm.id);
-                                    let is_open = self.is_open(&vm.id);
-                                    let pending = self.connecting.iter().any(|p|p.id==vm.id);
+                                    let key=self.incus_resource(&vm.id);
+                                    let is_active = self.active.as_ref() == Some(&key);
+                                    let opened = self.tabs.iter().find(|t| t.id == key);
+                                    let pending = self.connecting.iter().any(|p|p.id==key);
                                     let running = vm.running();
                                     let id_open = vm.id.clone();
                                     let id_start = vm.id.clone();
@@ -218,15 +242,15 @@ impl IncusManager {
                                                     .child("…"),
                                             )
                                         })
-                                        .when(is_open && !pending, |el| {
+                                        .when_some(opened.filter(|_| !pending), |el, tab| {
                                             el.child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme::accent())
-                                                    .child("●"),
+                                                    .child(if tab.restored { "○" } else { "●" }),
                                             )
                                         })
-                                        .when(vm.startable() && !self.changing.contains(&vm.id), |el| {
+                                        .when(vm.startable() && !self.incus.changing.contains(&vm.id), |el| {
                                             // Starting a VM is an explicit act,
                                             // so it gets its own control rather
                                             // than happening on row click.
@@ -271,6 +295,7 @@ impl IncusManager {
                             })
                     })),
             )
+            .child(self.render_rdp_sidebar(cx))
     }
 
     /// The titlebar strip: window chrome, sidebar toggle, and the tabs —
@@ -282,7 +307,8 @@ impl IncusManager {
         let mut current: Option<SharedString> = None;
 
         for (index, tab) in self.tabs.iter().enumerate() {
-            let project = tab.id.project.clone();
+            let serial = tab.serial;
+            let project = tab.id.group();
             let color = theme::group(&project);
             let is_active = self.active.as_ref() == Some(&tab.id);
             let collapsed = self.collapsed_groups.contains(&project);
@@ -290,12 +316,14 @@ impl IncusManager {
             // Group header: a coloured pill introducing the run of tabs.
             if current.as_ref() != Some(&project) {
                 current = Some(project.clone());
-                let members = self.tabs.iter().filter(|t| t.id.project == project).count();
+                let members = self.tabs.iter().filter(|t| t.id.group() == project).count();
                 let project_for_click = project.clone();
 
                 rows.push(
                     div()
                         .id(SharedString::from(format!("group-{project}")))
+                        .debug_selector(move || format!("group-{serial}"))
+                        .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -327,7 +355,7 @@ impl IncusManager {
             }
 
             // A folded group still shows whichever tab you are looking at.
-            if collapsed && !is_active {
+            if collapsed && !self.visible(tab) {
                 continue;
             }
 
@@ -342,7 +370,21 @@ impl IncusManager {
 
             rows.push(
                 div()
-                    .id(element_id(&tab.id, "tab"))
+                    .id(tab.id.element_id("tab"))
+                    .debug_selector(move || format!("tab-{serial}"))
+                    .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_drag(
+                        TabDrag {
+                            serial,
+                            name: tab.id.name(),
+                        },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
+                    .drag_over::<TabDrag>(|style, _, _, _| style.bg(theme::selected()))
+                    .on_drop(cx.listener(move |s, drag: &TabDrag, _, cx| {
+                        s.reorder_tab(drag.serial, serial);
+                        cx.notify();
+                    }))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -380,11 +422,11 @@ impl IncusManager {
                             } else {
                                 theme::dim()
                             })
-                            .child(tab.id.name.clone()),
+                            .child(tab.id.name()),
                     )
                     .child(
                         div()
-                            .id(element_id(&tab.id, "close"))
+                            .id(tab.id.element_id("close"))
                             .text_xs()
                             .text_color(theme::faint())
                             .hover(|s| s.text_color(theme::danger()))
@@ -408,11 +450,7 @@ impl IncusManager {
                             })),
                     )
                     .on_click(cx.listener(move |state, _, window, cx| {
-                        // Deliberately not `open_or_focus`: a tab row exists
-                        // only for a tab that is already connected, so
-                        // clicking one must never be able to *start* a
-                        // console — that is what turned a stray click into a
-                        // reconnect of the tab being closed.
+                        // Selecting a tab never starts a new connection.
                         state.focus_tab(&id_focus, window, cx);
                     }))
                     .into_any_element(),
@@ -421,6 +459,9 @@ impl IncusManager {
 
         // Pending tabs, so clicking a VM shows something immediately.
         for pending in &self.connecting {
+            if self.is_open(&pending.id) {
+                continue; // A restored tab already shows this attempt.
+            }
             let serial = pending.serial;
             if reveal && self.wanted == Some(serial) {
                 self.tab_scroll.scroll_to_item(rows.len());
@@ -428,6 +469,7 @@ impl IncusManager {
             let id = &pending.id;
             rows.push(
                 div()
+                    .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_row()
                     .items_center()
@@ -435,16 +477,11 @@ impl IncusManager {
                     .px_3()
                     .h_full()
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::faint())
-                            .child(id.name.clone()),
-                    )
+                    .child(div().text_sm().text_color(theme::faint()).child(id.name()))
                     .child(div().text_xs().text_color(theme::faint()).child("连接中…"))
                     .child(
                         div()
-                            .id(element_id(id, "cancel"))
+                            .id(id.element_id("cancel"))
                             .text_xs()
                             .text_color(theme::accent())
                             .cursor_pointer()
@@ -470,9 +507,16 @@ impl IncusManager {
             .border_b_1()
             .border_color(theme::border())
             .overflow_hidden()
-            // The strip *is* the titlebar, so dragging it moves the window.
-            .on_mouse_down(GpuiMouseButton::Left, |_, window, _| {
-                window.start_window_move();
+            // Interactive children consume the press before it reaches this strip.
+            .on_mouse_down(GpuiMouseButton::Left, |event, window, _| {
+                if window.is_fullscreen() {
+                    return;
+                }
+                if event.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
             })
             // Mirrors the sidebar's width so the first tab lines up exactly
             // with the console's left edge.
@@ -491,6 +535,8 @@ impl IncusManager {
                     .child(
                         div()
                             .id("toggle-sidebar")
+                            .debug_selector(|| "toggle-sidebar".into())
+                            .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -542,77 +588,264 @@ impl IncusManager {
             )
     }
 
-    pub(crate) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_status_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tab = self.active_tab();
+        let width = window.viewport_size().width;
+        let compact = width < px(760.);
+        let message = self
+            .messages
+            .iter()
+            .any(|m| m.severity != Severity::ListError);
+        let quality = tab.filter(|t| t.rdp.is_some() && t.frame.is_some());
         let detail = tab.map(|t| {
-            let (w, h) = t.frame_size().unwrap_or((0, 0));
+            let Some((w, h)) = t.frame_size() else {
+                return t.id.detail().to_string();
+            };
             let pointer = if t.handle.absolute_pointer() {
                 "绝对定位"
             } else {
                 "相对移动"
             };
-            format!(
-                "{}  ·  {w}×{h}  ·  {pointer}  ·  {}",
-                t.id.project,
-                self.host_layout.label()
-            )
+            let layout = self.host_layout.label();
+            if t.rdp.is_some() {
+                format!(
+                    "{w}×{h}  ·  {}  ·  {pointer}  ·  {layout}  ·  ⌘↩ Windows 键  ·  ⌘C / ⌘V 文本、图片、文件",
+                    t.id.detail()
+                )
+            } else {
+                format!("{}  ·  {w}×{h}  ·  {pointer}  ·  {layout}", t.id.detail())
+            }
         });
 
         div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
+            .gap_3()
             .flex_shrink_0()
             .h(px(22.0))
             .px_3()
             .bg(theme::panel())
             .border_t_1()
             .border_color(theme::border())
+            .overflow_hidden()
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme::faint())
-                    .child(detail.unwrap_or_else(|| "未连接".into())),
+                    .flex()
+                    .flex_1()
+                    .gap_3()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .when_some(
+                        quality.filter(|_| width >= px(450.) && (!compact || !message)),
+                        |el, t| {
+                            let mut reading = t.quality;
+                            if compact {
+                                reading.bandwidth_kbps = None;
+                            }
+                            if width < px(560.) {
+                                reading.rtt_ms = None;
+                            }
+                            let color = match t.quality.rtt_ms {
+                                Some(0..=80) => theme::running(),
+                                Some(81..=180) => rgb(0xdca747),
+                                Some(_) => theme::danger(),
+                                None => theme::dim(),
+                            };
+                            el.child(
+                                div()
+                                    .debug_selector(|| "rdp-quality".into())
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .max_w(px(245.))
+                                    .child(
+                                        div().size(px(6.)).rounded_full().flex_shrink_0().bg(color),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text())
+                                            .child(reading.label()),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(!message && (!compact || quality.is_none()), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::faint())
+                                .min_w_0()
+                                .truncate()
+                                .child(detail.unwrap_or_else(|| "未连接".into())),
+                        )
+                    })
+                    .children(
+                        self.messages
+                            .iter()
+                            .filter(|m| m.severity != Severity::ListError)
+                            .map(|message| {
+                                div()
+                                    .text_xs()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(match message.severity {
+                                        Severity::Error | Severity::ListError => theme::danger(),
+                                        Severity::Notice => theme::accent(),
+                                    })
+                                    .child(message.text.clone())
+                            }),
+                    ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_shrink_0()
                     .gap_3()
                     .items_center()
-                    .children(self.messages.iter().map(|message| {
-                        div()
-                            .text_xs()
-                            .text_color(match message.severity {
-                                Severity::Error | Severity::ListError => theme::danger(),
-                                Severity::Notice => theme::accent(),
-                            })
-                            .child(message.text.clone())
-                    }))
-                    .when(tab.is_some(), |el| {
+                    .when_some(
+                        tab.filter(|t| t.can_resize() && (t.hidpi || window.scale_factor() > 1.)),
+                        |el, t| {
+                            let serial = t.serial;
+                            el.child(
+                                div()
+                                    .id("rdp-hidpi")
+                                    .debug_selector(|| "rdp-hidpi".into())
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(if t.hidpi {
+                                        theme::accent()
+                                    } else {
+                                        theme::dim()
+                                    })
+                                    .hover(|s| s.text_color(theme::text()))
+                                    .child(if t.hidpi { "高清 ✓" } else { "高清" })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if let Some(tab) = s.active_tab_mut()
+                                            && tab.serial == serial
+                                            && tab.can_resize()
+                                        {
+                                            tab.hidpi = !tab.hidpi;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        },
+                    )
+                    .when(
+                        tab.is_some_and(|t| t.frame.is_some() && t.challenge.is_none()),
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("screenshot")
+                                    .debug_selector(|| "screenshot".into())
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(theme::accent())
+                                    .hover(|s| s.text_color(theme::text()))
+                                    .child(if self.screenshot_task == Some(Screenshot::Copy) {
+                                        "复制中…"
+                                    } else if compact {
+                                        "截图复制"
+                                    } else {
+                                        "截图复制 ⌘⇧S"
+                                    })
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.screenshot(Screenshot::Copy, w, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("save-screenshot")
+                                    .debug_selector(|| "save-screenshot".into())
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(theme::dim())
+                                    .hover(|s| s.text_color(theme::text()))
+                                    .child(if self.screenshot_task == Some(Screenshot::Save) {
+                                        "保存中…"
+                                    } else {
+                                        "另存为…"
+                                    })
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.screenshot(Screenshot::Save, w, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("cad")
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(theme::faint())
+                                    .hover(|s| s.text_color(theme::text()))
+                                    .child(if compact {
+                                        "Ctrl+Alt+Del"
+                                    } else {
+                                        "发送 Ctrl+Alt+Del"
+                                    })
+                                    .on_click(cx.listener(|state, _, _, _| {
+                                        state.send_ctrl_alt_del();
+                                    })),
+                            )
+                        },
+                    )
+                    .when(self.tabs.len() >= 2, |el| {
                         el.child(
                             div()
-                                .id("cad")
+                                .id("toggle-split")
+                                .debug_selector(|| "toggle-split".into())
+                                .flex_shrink_0()
                                 .text_xs()
                                 .cursor_pointer()
-                                .text_color(theme::faint())
-                                .hover(|s| s.text_color(theme::text()))
-                                .child("发送 Ctrl+Alt+Del")
-                                .on_click(cx.listener(|state, _, _, _| {
-                                    state.send_ctrl_alt_del();
-                                })),
+                                .text_color(theme::text())
+                                .hover(|s| s.text_color(theme::accent()))
+                                .child(if self.split.is_some() {
+                                    "合并 ⌘D"
+                                } else {
+                                    "分屏 ⌘D"
+                                })
+                                .on_click(cx.listener(|s, _, w, cx| s.toggle_split(w, cx))),
                         )
                     })
-                    // Last, so the version sits in the corner and the
-                    // variable-length messages grow to its left instead of
-                    // pushing it around.
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::faint())
-                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                    ),
+                    .when(tab.is_some() || window.is_fullscreen(), |el| {
+                        el.child(
+                            div()
+                                .id("toggle-fullscreen")
+                                .debug_selector(|| "toggle-fullscreen".into())
+                                .flex_shrink_0()
+                                .px_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(theme::text())
+                                .hover(|s| s.text_color(theme::accent()))
+                                .child(if window.is_fullscreen() {
+                                    "退出全屏"
+                                } else {
+                                    "全屏 ⌃⌘F"
+                                })
+                                .on_click(cx.listener(|s, _, w, cx| s.toggle_fullscreen(w, cx))),
+                        )
+                    })
+                    .when(!compact, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::faint())
+                                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                        )
+                    }),
             )
     }
 }

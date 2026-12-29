@@ -4,7 +4,7 @@
 //! see `incus_remote`) instead of shelling out to the `incus` CLI: no
 //! install-path guessing, and no dependency on the CLI's own
 //! viewer-detection heuristics for the console (see `spice_session`). Every
-//! function here must run on a tokio runtime — `spice_session::runtime()` is
+//! function here must run on a tokio runtime — `crate::session::runtime()` is
 //! the one the app already keeps around for exactly this.
 
 use crate::incus_remote::{self, Connection, Remote};

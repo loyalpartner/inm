@@ -7,10 +7,10 @@ use gpui::{
     Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use super::{element_id, status_dot};
-use crate::{IncusManager, MenuAction, Overlay, PowerAction, theme};
+use super::status_dot;
+use crate::{MenuAction, Overlay, PowerAction, Workspace, theme};
 
-impl IncusManager {
+impl Workspace {
     pub(crate) fn render_context_menu(
         &self,
         window: &Window,
@@ -25,8 +25,8 @@ impl IncusManager {
             return None;
         };
         let (id, position, power_menu_open) = (id.clone(), *position, *power_menu_open);
-        let vm = self.vms.iter().find(|v| v.id == id)?.clone();
-        let busy = self.changing.contains(&id);
+        let vm = self.incus.vms.iter().find(|v| v.id == id)?.clone();
+        let busy = self.incus.changing.contains(&id);
         let running = vm.running();
 
         // `closes_power_menu` is set for every top-level item except "电源"
@@ -546,7 +546,7 @@ impl IncusManager {
                             .justify_between()
                             .items_center()
                             .child(if query.is_empty() {
-                                "跳转到虚拟机…".to_string()
+                                "跳转到虚拟机或远程桌面…".to_string()
                             } else {
                                 query
                             })
@@ -559,12 +559,11 @@ impl IncusManager {
                     )
                     .children(matches.into_iter().enumerate().map(|(i, vm)| {
                         let is_selected = i == selected;
-                        let running = vm.running();
-                        let id = vm.id.clone();
+                        let running = vm.available();
 
                         div()
-                            .id(element_id(&vm.id, "pal"))
-                            .debug_selector(|| format!("choice-{}", vm.id.name))
+                            .id(vm.id.element_id("pal"))
+                            .debug_selector(|| format!("choice-{}", vm.id.name()))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -574,26 +573,26 @@ impl IncusManager {
                             .cursor_pointer()
                             .when(is_selected, |s| s.bg(theme::selected()))
                             .hover(|s| s.bg(theme::hover()))
-                            .child(status_dot(vm.state))
+                            .when_some(vm.state, |row, state| row.child(status_dot(state)))
+                            .when(matches!(&vm.id, crate::Resource::Rdp(p) if self.rdp.activity.favorites.contains(&p.id)), |row| {
+                                row.child(div().text_sm().text_color(gpui::rgb(0xe4b452)).child("★"))
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(if running { theme::text() } else { theme::dim() })
-                                    .child(vm.id.name.clone()),
+                                    .child(vm.id.name()),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::faint())
-                                    .child(vm.id.project.clone()),
+                                    .child(vm.id.detail()),
                             )
                             .on_click(cx.listener(move |state, _, window, cx| {
-                                state.close_palette(window, cx);
-                                if running {
-                                    state.open_or_focus(id.clone(), window, cx);
-                                }
+                                state.open_choice(&vm, window, cx);
                             }))
                     })),
             )
@@ -646,9 +645,9 @@ impl IncusManager {
                                 cx.listener(|state, _, window, cx| state.open_remotes(window, cx)),
                             ),
                     )
-                    .children(self.remotes.iter().map(|entry| {
+                    .children(self.incus.remotes.iter().map(|entry| {
                         let name = SharedString::from(entry.name.clone());
-                        let is_current = name == self.current_remote;
+                        let is_current = name == self.incus.current_remote;
                         let name_for_click = name.clone();
                         div()
                             .id(SharedString::from(format!("remote-{name}")))
