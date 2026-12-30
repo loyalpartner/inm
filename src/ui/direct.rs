@@ -553,7 +553,7 @@ impl Workspace {
                                 .px_3()
                                 .rounded_md()
                                 .cursor_text()
-                                .truncate()
+                                .debug_selector(move || format!("direct-{field:?}"))
                                 .bg(theme::bg())
                                 .border_1()
                                 .border_color(if selected {
@@ -561,12 +561,11 @@ impl Workspace {
                                 } else {
                                     theme::border()
                                 })
-                                .when(value.is_empty(), |el| el.text_color(theme::faint()))
-                                .child(if value.is_empty() {
-                                    hint.to_string()
-                                } else {
-                                    value
-                                })
+                                .child(super::input_text(
+                                    value,
+                                    hint,
+                                    (selected && !form.busy()).then_some(&self.remote_focus),
+                                ))
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if let Overlay::Direct(f) = &mut s.overlay
                                         && !f.busy()

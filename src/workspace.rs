@@ -83,28 +83,11 @@ impl Workspace {
         if a == b {
             return;
         }
-        if self.tabs[a].id.group() == self.tabs[b].id.group() {
-            let tab = self.tabs.remove(a);
-            self.tabs.insert(b, tab);
-        } else {
-            // One header per group. A cross-group drop moves the whole run.
-            let run = |i: usize| {
-                let group = self.tabs[i].id.group();
-                let same = |t: &crate::ConsoleTab| t.id.group() == group;
-                self.tabs.iter().position(same).unwrap()
-                    ..self.tabs.iter().rposition(same).unwrap() + 1
-            };
-            let src = run(a);
-            let dst = run(b);
-            if a < b {
-                self.tabs[src.start..dst.end].rotate_left(src.len());
-            } else {
-                self.tabs[dst.start..src.end].rotate_right(src.len());
-            }
-        }
+        let tab = self.tabs.remove(a);
+        self.tabs.insert(b, tab);
     }
 
-    fn endpoint(&self, remote: &str) -> Option<[u8; 32]> {
+    pub(crate) fn endpoint(&self, remote: &str) -> Option<[u8; 32]> {
         let entry = self.incus.remotes.iter().find(|r| r.name == remote)?;
         Some(Sha256::digest(entry.address.as_bytes()).into())
     }

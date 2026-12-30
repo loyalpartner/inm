@@ -1,6 +1,14 @@
 use super::*;
 use gpui::{MouseButton, TestAppContext, point};
 
+fn click_ui(cx: &mut gpui::VisualTestContext, id: &'static str) {
+    let point = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("missing {id}"))
+        .center();
+    cx.simulate_click(point, Default::default());
+}
+
 fn id(name: &str) -> VmId {
     VmId {
         project: "test".into(),
@@ -175,16 +183,22 @@ fn remote_menu_waits_for_click_and_manager_can_cancel(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(manager);
     cx.update(|_, app| {
         view.update(app, |s, cx| {
-            s.overlay = Overlay::RemoteSwitcher;
             s.incus.remote = Ok(Arc::new(Remote::Local("unused".into())));
             cx.notify();
         })
     });
     cx.run_until_parked();
-    let pos = cx.debug_bounds("remote-mock").unwrap().center();
+    let toggle = cx.debug_bounds("sidebar-settings").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    let pos = cx.debug_bounds("settings-shortcuts").unwrap().center();
     cx.simulate_mouse_down(pos, MouseButton::Left, Default::default());
-    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::RemoteSwitcher)));
+    assert!(cx.update(|_, app| matches!(
+        view.read(app).overlay,
+        Overlay::SidebarMenu(ui::SidebarMenu::Settings, _)
+    )));
     cx.simulate_mouse_up(pos, MouseButton::Left, Default::default());
+    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::Tools(_))));
+    cx.simulate_keystrokes("escape");
     assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::None)));
     cx.update(|window, app| {
         view.update(app, |s, cx| {
@@ -320,6 +334,7 @@ fn rdp_form_is_independent_of_incus_and_does_not_forward_or_save_passwords(
         })
     });
     cx.run_until_parked();
+    click_ui(cx, "connection-add");
     let add = cx.debug_bounds("rdp-add").unwrap().center();
     cx.simulate_click(add, Default::default());
     cx.simulate_keystrokes("p c tab a l i c e tab s e c r e t escape");
@@ -979,20 +994,24 @@ fn rdp_sidebar_favorites_and_history_follow_successful_saved_sessions(cx: &mut T
             s.rdp = rdp::RdpProvider::open(Some(path.clone()));
             s.rdp.update(first.clone(), false).unwrap();
             s.rdp.update(second.clone(), false).unwrap();
+            s.rebuild_sidebar();
             cx.notify();
         })
     });
     cx.run_until_parked();
     let pos = cx.debug_bounds(star).unwrap().center();
     cx.simulate_click(pos, Default::default());
-    let fav = cx.debug_bounds("rdp-favorites").unwrap().center();
-    cx.simulate_click(fav, Default::default());
+    cx.run_until_parked();
     cx.update(|w, app| {
         view.update(app, |s, cx| {
             assert!(matches!(s.overlay, Overlay::None));
-            assert_eq!(s.visible_profiles("").len(), 1);
-            assert_eq!(s.visible_profiles("alice")[0].id, first.id);
-            assert!(s.visible_profiles("bob").is_empty());
+            assert!(matches!(&s.nav.rows[0].choice.id, Resource::Rdp(p) if p.id==first.id));
+            assert_eq!(s.nav.rows.len(), 3);
+            s.filter = "bob".into();
+            s.rebuild_sidebar();
+            assert_eq!(s.nav.rows.len(), 1);
+            assert!(matches!(&s.nav.rows[0].choice.id, Resource::Rdp(p) if p.id==second.id));
+            s.filter.clear();
             s.set_vms(
                 (0..15)
                     .map(|i| Vm {
@@ -1003,7 +1022,7 @@ fn rdp_sidebar_favorites_and_history_follow_successful_saved_sessions(cx: &mut T
                     .collect(),
             );
             s.open_palette(w, cx);
-            let choices = s.palette_matches();
+            let choices = &s.overlay.palette().unwrap().rows;
             assert!(matches!(&choices[0].id,Resource::Rdp(p) if p.id==first.id));
             s.dismiss_overlay(w);
             let temporary = rdp::Profile::new(None, "temp", "t", "", "").unwrap();
@@ -1032,21 +1051,21 @@ fn rdp_sidebar_favorites_and_history_follow_successful_saved_sessions(cx: &mut T
         })
     });
     cx.run_until_parked();
-    let recent = cx.debug_bounds("rdp-recent").unwrap().center();
-    cx.simulate_click(recent, Default::default());
     cx.update(|_, app| {
         let s = view.read(app);
-        assert_eq!(s.rdp.activity.recent, vec![second.id]);
-        assert_eq!(s.visible_profiles("")[0].id, second.id);
+        assert_eq!(s.nav.activity.recent, vec![navigation::Key::Rdp(second.id)]);
+        assert!(matches!(&s.nav.rows[0].choice.id, Resource::Rdp(p) if p.id==first.id));
     });
     for answer in ["取消", "清空"] {
-        let clear = cx.debug_bounds("rdp-clear-recent").unwrap().center();
+        click_ui(cx, "sidebar-settings");
+        let clear = cx.debug_bounds("nav-clear-recent").unwrap().center();
         cx.simulate_click(clear, Default::default());
         cx.simulate_prompt_answer(answer);
         cx.run_until_parked();
         let stored = rdp::RdpProvider::open(Some(path.clone()));
-        assert_eq!(stored.activity.recent.is_empty(), answer == "清空");
-        assert!(stored.activity.favorites.contains(&first.id));
+        let activity = navigation::Activity::load(&path, &stored.items).unwrap();
+        assert_eq!(activity.recent.is_empty(), answer == "清空");
+        assert!(activity.favorites.contains(&navigation::Key::Rdp(first.id)));
         assert_eq!(stored.items.len(), 2);
     }
     assert_eq!(cx.update(|_, app| view.read(app).tabs.len()), 3);
@@ -1188,7 +1207,7 @@ fn titlebar_controls_consume_double_clicks(cx: &mut TestAppContext) {
     cx.run_until_parked();
     // The test platform deliberately panics on zoom. A press that bubbles
     // through any of these controls would accidentally zoom a native window.
-    for control in ["tab-2", "group-1", "toggle-sidebar"] {
+    for control in ["tab-2", "toggle-sidebar"] {
         let position = cx.debug_bounds(control).unwrap().center();
         cx.simulate_event(gpui::MouseDownEvent {
             button: MouseButton::Left,
@@ -1202,13 +1221,12 @@ fn titlebar_controls_consume_double_clicks(cx: &mut TestAppContext) {
     cx.update(|_, app| {
         let s = view.read(app);
         assert_eq!(s.active_tab().unwrap().serial, 2);
-        assert_eq!(s.collapsed_groups.len(), 1);
         assert!(!s.sidebar_visible);
     });
 }
 
 #[gpui::test]
-fn drag_tabs_keeps_groups_and_split_stable(cx: &mut TestAppContext) {
+fn drag_moves_one_tab_across_projects_and_keeps_split_stable(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(manager);
     cx.update(|w, app| {
         view.update(app, |s, cx| {
@@ -1242,10 +1260,10 @@ fn drag_tabs_keeps_groups_and_split_stable(cx: &mut TestAppContext) {
             let order = |s: &Workspace| s.tabs.iter().map(|t| t.serial).collect::<Vec<_>>();
             assert_eq!(order(s), vec![2, 1, 3, 4]);
             s.reorder_tab(2, 4);
-            assert_eq!(order(s), vec![3, 4, 2, 1]);
+            assert_eq!(order(s), vec![1, 3, 4, 2]);
             s.reorder_tab(1, 3);
             s.reorder_tab(2, 99);
-            assert_eq!(order(s), vec![2, 1, 3, 4]);
+            assert_eq!(order(s), vec![3, 1, 4, 2]);
             assert_eq!(s.split, Some([1, 2]));
             assert_eq!(s.active_tab().unwrap().serial, 1);
             cx.notify();
@@ -1974,7 +1992,7 @@ fn vm_menu_offers_rdp_and_vnc_without_starting_a_console(cx: &mut TestAppContext
     cx.update(|_, app| {
         view.update(app, |s, cx| {
             s.incus.vms[0].state = incus::Status::Running;
-            s.regroup();
+            s.rebuild_sidebar();
             cx.notify();
         })
     });
@@ -2005,30 +2023,34 @@ fn all_servers_use_distinct_vm_keys_and_scope_the_palette(cx: &mut TestAppContex
         view.update(app, |s, cx| {
             let second: SharedString = "lab".into();
             let remote = Arc::new(Remote::Local("/nonexistent-inm-test-socket".into()));
-            s.inventory.all = true;
             s.inventory
                 .others
                 .insert(second.clone(), Ok((remote, s.incus.vms.clone())));
             s.inventory
                 .others
                 .insert("offline".into(), Err("offline".into()));
-            s.regroup();
-            assert_eq!(s.incus.grouped.len(), 2);
+            s.rebuild_sidebar();
+            assert_eq!(s.nav.rows.len(), 2);
+            assert_ne!(s.nav.rows[0].hint, s.nav.rows[1].hint);
             s.open_palette(w, cx);
-            let hits = s.palette_matches();
+            let hits = &s.overlay.palette().unwrap().rows;
             assert_eq!(hits.len(), 2);
             assert_ne!(hits[0].id.element_id("vm"), hits[1].id.element_id("vm"));
             s.overlay.palette_mut().unwrap().query = "lab".into();
-            let hits = s.palette_matches();
+            s.refresh_palette();
+            let hits = &s.overlay.palette().unwrap().rows;
             assert_eq!(hits.len(), 1);
             assert!(matches!(&hits[0].id,Resource::Incus{remote,..} if remote==&second));
             s.close_palette(w, cx);
             s.filter = "lab".into();
-            s.regroup();
-            assert_eq!(s.incus.grouped.len(), 1);
-            assert!(s.incus.grouped[0].remote == second);
-            s.show_inventory(false, cx);
-            assert!(s.incus.grouped.is_empty());
+            s.rebuild_sidebar();
+            assert_eq!(s.nav.rows.len(), 1);
+            assert!(
+                matches!(&s.nav.rows[0].choice.id, Resource::Incus {remote,..} if remote == &second)
+            );
+            assert!(s.nav.rows[0].hint.is_none());
+            s.reload_inventory(cx);
+            assert!(s.nav.rows.is_empty());
             assert!(!s.select_vm_source(&second, &id("demo"), w, cx));
         })
     });
@@ -2143,12 +2165,14 @@ fn vnc_profiles_are_searchable_without_incus_and_never_save_the_password(cx: &mu
         })
     });
     cx.run_until_parked();
+    click_ui(cx, "connection-add");
     let add = cx.debug_bounds("vnc-add").unwrap().center();
     cx.simulate_click(add, Default::default());
     assert!(cx.debug_bounds("vnc-connect").is_some());
     assert!(cx.debug_bounds("rdp-remember").is_none());
     cx.simulate_keystrokes("p c tab s e c r e t escape");
     assert!(!path.exists());
+    click_ui(cx, "connection-add");
     cx.simulate_click(add, Default::default());
     cx.simulate_keystrokes("p c tab s e c r e t tab l a b tab d e v");
     let save = cx.debug_bounds("vnc-save").unwrap().center();
@@ -2321,5 +2345,658 @@ fn vnc_stacked_displays_share_pointer_geometry_and_follow_layout_changes(cx: &mu
         let s = view.read(app);
         assert_eq!(s.tabs[0].monitor, MonitorView::Both);
         assert!(!s.tabs[0].dual_ready());
+    });
+}
+
+#[gpui::test]
+fn source_tabs_share_filter_and_keep_the_active_console(cx: &mut TestAppContext) {
+    use crate::navigation::Source;
+    let (view, cx) = cx.add_window_view(manager);
+    let p = rdp::Profile::new(
+        Some(uuid::Uuid::nil()),
+        "demo.local",
+        "user",
+        "demo",
+        "team",
+    )
+    .unwrap();
+    let (handle, mut input) = session::ConsoleHandle::channel();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp.items.push(p.clone());
+            s.vnc
+                .items
+                .push(vnc::Profile::new(Some(p.id), "demo.local", "demo", "team").unwrap());
+            s.nav
+                .activity
+                .favorites
+                .insert(navigation::Key::Vnc { vnc: p.id });
+            s.set_vms(vec![
+                s.incus.vms[0].clone(),
+                Vm {
+                    id: id("other"),
+                    state: incus::Status::Running,
+                    location: "".into(),
+                },
+            ]);
+            s.attach_console(32, resource("demo"), handle);
+            let vm = s.nav_key(&resource("demo")).unwrap();
+            s.nav.activity.favorites.insert(vm);
+            s.nav.activity.favorites.insert(navigation::Key::Rdp(p.id));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    const VM: &str = "vm-incus-4:mock-4:testdemo";
+    const RDP: &str = "vm-rdp-00000000-0000-0000-0000-000000000000";
+    const VNC: &str = "vm-vnc-00000000-0000-0000-0000-000000000000";
+    for target in [
+        VM,
+        RDP,
+        VNC,
+        "source-all",
+        "source-incus",
+        "source-rdp",
+        "source-vnc",
+    ] {
+        assert!(cx.debug_bounds(target).is_some(), "{target}");
+    }
+    cx.simulate_keystrokes("cmd-f d e m");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.filter, "dem");
+        assert_eq!(s.nav.rows.len(), 3);
+        let labels: std::collections::BTreeSet<_> = s
+            .nav
+            .rows
+            .iter()
+            .filter_map(|row| row.hint.as_ref().map(SharedString::as_ref))
+            .collect();
+        assert_eq!(
+            labels,
+            std::collections::BTreeSet::from(["Incus", "RDP", "VNC"])
+        );
+    });
+    let mut positions = [VM, RDP, VNC].map(|target| cx.debug_bounds(target).unwrap().center().y);
+    positions.sort();
+    assert_eq!(positions[1] - positions[0], px(34.));
+    assert_eq!(positions[2] - positions[1], px(34.));
+    for (tab, source) in [
+        ("source-incus", Source::Incus),
+        ("source-rdp", Source::Rdp),
+        ("source-vnc", Source::Vnc),
+        ("source-all", Source::All),
+    ] {
+        let pos = cx.debug_bounds(tab).unwrap().center();
+        cx.simulate_click(pos, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let s = view.read(app);
+            assert!(s.nav.source == source);
+            assert_eq!(s.nav.rows.len(), if source == Source::All { 3 } else { 1 });
+            assert!(
+                s.nav
+                    .rows
+                    .iter()
+                    .all(|row| source.includes(row.key.as_ref().unwrap()))
+            );
+            assert_eq!(s.nav.rows[0].hint.is_some(), source == Source::All);
+            assert_eq!(s.filter, "dem");
+            assert_eq!(s.active_tab().unwrap().serial, 32);
+            assert!(s.connecting.is_empty());
+            assert!(s.incus.current_remote == "mock");
+        });
+    }
+    let clear = cx.debug_bounds("clear-search").unwrap().center();
+    cx.simulate_click(clear, Default::default());
+    assert!(cx.update(|_, app| view.read(app).filter.is_empty()));
+    assert!(input.try_recv().is_err());
+}
+
+#[gpui::test]
+fn incus_star_and_profile_menu_never_open_a_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rdp.json");
+    let p = rdp::Profile::new(Some(uuid::Uuid::nil()), "test", "a", "demo", "").unwrap();
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.rdp.update(p.clone(), false).unwrap();
+            s.incus.vms[0].state = incus::Status::Running;
+            s.rebuild_sidebar();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let star = cx
+        .debug_bounds("favorite-incus-4:mock-4:testdemo")
+        .unwrap()
+        .center();
+    cx.simulate_click(star, Default::default());
+    cx.run_until_parked();
+    let pos = cx
+        .debug_bounds("vm-rdp-00000000-0000-0000-0000-000000000000")
+        .unwrap()
+        .center();
+    cx.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(pos, MouseButton::Right, Default::default());
+    let menu = cx.debug_bounds("menu-favorite").unwrap().center();
+    cx.simulate_click(menu, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert!(s.tabs.is_empty() && s.connecting.is_empty());
+        assert!(matches!(s.overlay, Overlay::None));
+        assert_eq!(s.nav.activity.favorites.len(), 2);
+        assert!(s.nav.activity.recent.is_empty());
+        assert_eq!(
+            navigation::Activity::load(&path, &s.rdp.items)
+                .unwrap()
+                .favorites,
+            s.nav.activity.favorites
+        );
+    });
+    let more = cx
+        .debug_bounds("more-rdp-00000000-0000-0000-0000-000000000000")
+        .unwrap()
+        .center();
+    cx.simulate_click(more, Default::default());
+    assert!(cx.debug_bounds("menu-edit").is_some());
+    assert!(cx.debug_bounds("rdp-connect").is_none());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::None)));
+}
+
+#[gpui::test]
+fn incus_recent_waits_for_first_frame_and_scopes_clear(cx: &mut TestAppContext) {
+    use crate::navigation::{Activity, Change, Key};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rdp.json");
+    let (view, cx) = cx.add_window_view(manager);
+    let p = rdp::Profile::new(None, "test", "a", "demo", "").unwrap();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.rdp.update(p.clone(), false).unwrap();
+            s.attach_console(4, resource("demo"), session::ConsoleHandle::channel().0);
+            s.watch_frames(4, rx, cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(!dir.path().join("navigation.json").exists());
+    tx.unbounded_send(desktop_frame(16)).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            assert_eq!(
+                s.nav.activity.recent,
+                vec![s.nav_key(&resource("demo")).unwrap()]
+            );
+            s.record_activity(Change::Connected(Arc::new(p.clone())), cx);
+        })
+    });
+    cx.run_until_parked();
+    tx.unbounded_send(desktop_frame(18)).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.nav.activity.recent.len(), 2);
+        assert_eq!(s.nav.activity.recent[0], Key::Rdp(p.id));
+    });
+    for id in ["source-incus", "sidebar-settings", "nav-clear-recent"] {
+        let point = cx.debug_bounds(id).unwrap().center();
+        cx.simulate_click(point, Default::default());
+    }
+    cx.simulate_prompt_answer("清空");
+    cx.run_until_parked();
+    let store = Activity::load(&path, std::slice::from_ref(&p)).unwrap();
+    assert_eq!(store.recent, vec![Key::Rdp(p.id)]);
+    assert!(!store.has_history(navigation::Source::Incus));
+    assert_eq!(cx.update(|_, app| view.read(app).nav.rows.len()), 1);
+    assert!(cx.update(|_, app| view.read(app).active_tab().unwrap().serial == 4));
+}
+
+#[gpui::test]
+fn small_window_keeps_source_tabs_and_rdp_actions_in_reach(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.simulate_resize(size(px(680.), px(360.)));
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.set_vms(
+                (0..40)
+                    .map(|n| Vm {
+                        id: id(&format!("vm-{n}")),
+                        state: incus::Status::Running,
+                        location: "".into(),
+                    })
+                    .collect(),
+            );
+            s.push_message("server unavailable".into(), Severity::ListError);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let source = cx.debug_bounds("source-rdp").unwrap().center();
+    assert!(source.y < px(100.));
+    cx.simulate_click(source, Default::default());
+    click_ui(cx, "connection-add");
+    let add = cx.debug_bounds("rdp-add").unwrap().center();
+    assert!(add.y > source.y && add.y < px(300.));
+    cx.simulate_click(add, Default::default());
+    assert!(cx.update(|_, app| matches!(view.read(app).overlay, Overlay::Direct(_))));
+    cx.simulate_keystrokes("escape");
+    let pos = cx.debug_bounds("source-incus").unwrap().center();
+    cx.simulate_click(pos, Default::default());
+    let menu = cx.debug_bounds("sidebar-settings").unwrap().center();
+    cx.simulate_click(menu, Default::default());
+    let manage = cx.debug_bounds("manage-remotes").unwrap().center();
+    assert!(manage.y > px(0.) && manage.y < menu.y);
+}
+
+#[gpui::test]
+fn vnc_sidebar_actions_and_history_are_isolated_from_an_identical_rdp_id(cx: &mut TestAppContext) {
+    use navigation::{Key, Source};
+    let dir = tempfile::tempdir().unwrap();
+    let uid = uuid::Uuid::nil();
+    let v = vnc::Profile::new(Some(uid), "office", "desk", "team").unwrap();
+    let r = rdp::Profile::new(Some(uid), "office", "demo", "desk", "team").unwrap();
+    let (view, cx) = cx.add_window_view(manager);
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(dir.path().join("rdp.json")));
+            s.vnc = vnc::VncProvider::open(Some(dir.path().join("vnc.json")));
+            s.rdp.update(r.clone(), false).unwrap();
+            s.vnc.update(v.clone(), false).unwrap();
+            s.record_activity(navigation::Change::Connected(Arc::new(r.clone())), cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let source = cx.debug_bounds("source-vnc").unwrap().center();
+    cx.simulate_click(source, Default::default());
+    cx.simulate_keystrokes("cmd-n");
+    assert!(cx.debug_bounds("vnc-connect").is_some());
+    cx.simulate_keystrokes("escape");
+    let more = cx
+        .debug_bounds("more-vnc-00000000-0000-0000-0000-000000000000")
+        .unwrap()
+        .center();
+    cx.simulate_click(more, Default::default());
+    let edit = cx.debug_bounds("menu-edit").unwrap().center();
+    cx.simulate_click(edit, Default::default());
+    assert!(cx.debug_bounds("vnc-remove").is_some());
+    cx.simulate_keystrokes("escape");
+    let star = cx
+        .debug_bounds("favorite-vnc-00000000-0000-0000-0000-000000000000")
+        .unwrap()
+        .center();
+    cx.simulate_click(star, Default::default());
+    cx.run_until_parked();
+    let key = Key::Vnc { vnc: uid };
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            assert!(s.tabs.is_empty() && matches!(s.overlay, Overlay::None));
+            assert!(s.nav.activity.favorites.contains(&key));
+            assert!(!s.nav.activity.favorites.contains(&Key::Rdp(uid)));
+            s.open_palette(w, cx);
+            assert!(
+                matches!(&s.overlay.palette().unwrap().rows[0].id,Resource::Vnc(p) if p.id==uid)
+            );
+            s.dismiss_overlay(w);
+            s.attach_console(
+                77,
+                Resource::Vnc(Arc::new(v.clone())),
+                session::ConsoleHandle::channel().0,
+            );
+            s.watch_frames(77, rx, cx);
+            assert_eq!(s.nav.activity.recent, vec![Key::Rdp(uid)]);
+            cx.notify();
+        })
+    });
+    tx.unbounded_send(desktop_frame(48)).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert!(s.nav.source == Source::Vnc);
+        assert_eq!(s.nav.activity.recent, vec![key.clone(), Key::Rdp(uid)]);
+        assert_eq!(s.nav.rows.len(), 1);
+    });
+    click_ui(cx, "sidebar-settings");
+    let clear = cx.debug_bounds("nav-clear-recent").unwrap().center();
+    cx.simulate_click(clear, Default::default());
+    cx.simulate_prompt_answer("清空");
+    cx.run_until_parked();
+    tx.unbounded_send(desktop_frame(64)).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.nav.activity.recent, vec![Key::Rdp(uid)]);
+        assert!(s.nav.activity.favorites.contains(&key));
+        assert_eq!(s.active_tab().unwrap().serial, 77);
+    });
+}
+
+#[gpui::test]
+fn temporary_and_retargeted_vnc_frames_do_not_enter_recent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vnc.json");
+    let (view, cx) = cx.add_window_view(manager);
+    let saved = vnc::Profile::new(None, "pc", "old", "").unwrap();
+    let temp = vnc::Profile::new(None, "pc", "temporary", "").unwrap();
+    let replaced = vnc::Profile::new(Some(saved.id), "new-host", "old", "").unwrap();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.vnc = vnc::VncProvider::open(Some(path.clone()));
+            s.vnc.update(saved.clone(), false).unwrap();
+            s.record_console_frame(Resource::Vnc(Arc::new(temp)), cx);
+            s.record_console_frame(Resource::Vnc(Arc::new(saved.clone())), cx);
+            // The app still has the old row while another client edits the file.
+            let mut other = vnc::VncProvider::open(Some(path.clone()));
+            other.update(replaced.clone(), false).unwrap();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| view.read(app).nav.activity.recent.is_empty()));
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.vnc = vnc::VncProvider::open(Some(path.clone()));
+            s.record_console_frame(Resource::Vnc(Arc::new(replaced)), cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).nav.activity.recent.clone()),
+        vec![navigation::Key::Vnc { vnc: saved.id }]
+    );
+    let stored = std::fs::read_to_string(dir.path().join("navigation.json")).unwrap();
+    assert!(!stored.contains("new-host"));
+}
+
+#[gpui::test]
+fn sidebar_keeps_order_until_explicit_refresh_while_palette_ranks_live(cx: &mut TestAppContext) {
+    use navigation::{Activity, Change, Key};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rdp.json");
+    let rdp = rdp::Profile::new(None, "office", "user", "Alpha", "").unwrap();
+    let vnc = vnc::Profile::new(None, "home", "Zulu", "").unwrap();
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(path.clone()));
+            s.vnc = vnc::VncProvider::open(Some(dir.path().join("vnc.json")));
+            s.rdp.update(rdp.clone(), false).unwrap();
+            s.vnc.update(vnc.clone(), false).unwrap();
+            s.rank_sidebar();
+            s.record_activity(Change::VncConnected(Arc::new(vnc.clone())), cx);
+            s.record_activity(Change::VncConnected(Arc::new(vnc.clone())), cx);
+            s.record_activity(Change::Connected(Arc::new(rdp.clone())), cx);
+        })
+    });
+    cx.run_until_parked();
+    let names = |s: &Workspace| {
+        s.nav
+            .rows
+            .iter()
+            .map(|row| row.choice.id.name().to_string())
+            .collect::<Vec<_>>()
+    };
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            assert_eq!(names(s), ["Alpha", "demo", "Zulu"]);
+            let mut vms = s.incus.vms.clone();
+            vms[0].state = incus::Status::Running;
+            s.set_vms(vms);
+            assert_eq!(names(s), ["Alpha", "demo", "Zulu"]);
+            s.open_palette(w, cx);
+            assert!(matches!(&s.overlay.palette().unwrap().rows[0].id, Resource::Vnc(p) if p.id == vnc.id));
+            s.dismiss_overlay(w);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click_ui(cx, "refresh");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            assert_eq!(names(s), ["Zulu", "Alpha", "demo"]);
+            s.nav.activity = Activity::load(&path, &s.rdp.items).unwrap();
+            s.rank_sidebar();
+            assert_eq!(names(s), ["Zulu", "Alpha", "demo"]);
+            s.record_activity(Change::Favorite(Key::Rdp(rdp.id), true), cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| names(view.read(app))),
+        ["Alpha", "Zulu", "demo"]
+    );
+}
+
+#[test]
+fn repeated_titles_distinguish_projects_and_accounts_even_with_the_same_host() {
+    let mut office = id("test");
+    office.project = "office".into();
+    let rdp = |username| {
+        Resource::Rdp(Arc::new(
+            rdp::Profile::new(None, "server", username, "test", "").unwrap(),
+        ))
+    };
+    let rows = [
+        resource("test"),
+        Resource::Incus {
+            remote: "mock".into(),
+            vm: office,
+        },
+        rdp("alice"),
+        rdp("bob"),
+        resource("solo"),
+    ];
+    let hints = Resource::name_hints(rows.iter());
+    assert_eq!(hints[0].as_ref().unwrap(), "test");
+    assert_eq!(hints[1].as_ref().unwrap(), "office");
+    assert!(hints[2].as_ref().unwrap().contains("alice"));
+    assert!(hints[3].as_ref().unwrap().contains("bob"));
+    assert!(hints[4].is_none());
+}
+
+#[gpui::test]
+fn caret_tracks_focus_and_stays_inside_long_inputs(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    let caret = |cx: &mut gpui::VisualTestContext, field| {
+        let pos = cx
+            .debug_bounds("input-caret")
+            .expect("focused field needs a caret")
+            .center();
+        let bounds = cx.debug_bounds(field).unwrap();
+        assert!(bounds.contains(&pos), "{field} {bounds:?} {pos:?}");
+        pos
+    };
+    click_ui(cx, "filter");
+    let start = caret(cx, "filter");
+    cx.simulate_keystrokes("a b c");
+    let end = caret(cx, "filter");
+    assert!(end.x > start.x);
+    cx.simulate_keystrokes("cmd-p");
+    let palette = cx.debug_bounds("input-caret").unwrap().center();
+    assert!(palette.x > end.x);
+    cx.simulate_keystrokes("escape cmd-n");
+    let first = caret(cx, "direct-Address");
+    cx.update(|_, app| {
+        app.write_to_clipboard(gpui::ClipboardItem::new_string("long".repeat(1000)))
+    });
+    cx.simulate_keystrokes("cmd-v");
+    let last = caret(cx, "direct-Address");
+    assert!(last.x > first.x + px(100.));
+    cx.simulate_keystrokes("tab tab");
+    let secret = caret(cx, "direct-Password");
+    cx.simulate_keystrokes("a b c");
+    assert!(caret(cx, "direct-Password").x > secret.x);
+    cx.simulate_keystrokes("shift-tab");
+    caret(cx, "direct-Username");
+    cx.simulate_keystrokes("escape");
+    click_ui(cx, "source-vnc");
+    cx.simulate_keystrokes("cmd-n tab");
+    caret(cx, "direct-Password");
+    cx.simulate_keystrokes("escape");
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.overlay = Overlay::Remotes(Box::default());
+            w.focus(&s.remote_focus);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    click_ui(cx, "add-remote");
+    caret(cx, "remote-name");
+    cx.simulate_keystrokes("tab");
+    caret(cx, "remote-value");
+    cx.simulate_keystrokes("escape escape");
+    cx.update(|w, app| view.update(app, |s, cx| s.begin_rename(id("demo"), w, cx)));
+    cx.run_until_parked();
+    let rename = cx.debug_bounds("input-caret").unwrap().center();
+    cx.simulate_keystrokes("backspace");
+    assert!(cx.debug_bounds("input-caret").unwrap().center().x < rename.x);
+}
+
+#[gpui::test]
+fn hiding_a_focused_search_restores_keyboard_shortcuts(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    for shortcut in [true, false] {
+        cx.simulate_keystrokes("cmd-f d");
+        if shortcut {
+            cx.simulate_keystrokes("cmd-b");
+        } else {
+            click_ui(cx, "toggle-sidebar");
+        }
+        cx.update(|w, app| {
+            let s = view.read(app);
+            assert!(!s.sidebar_visible);
+            assert!(s.console_focus.is_focused(w));
+        });
+        cx.simulate_keystrokes("cmd-b");
+        assert!(cx.update(|_, app| view.read(app).sidebar_visible));
+    }
+}
+
+#[gpui::test]
+fn caret_blinks_only_while_an_input_has_focus(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-f");
+    let tick = |cx: &mut gpui::VisualTestContext| {
+        let before = cx.update(|_, app| view.read(app).render_seq);
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.update(|_, app| view.read(app).render_seq) > before
+    };
+    assert!(tick(cx));
+    cx.simulate_keystrokes("escape");
+    assert!(!tick(cx));
+}
+
+#[gpui::test]
+fn removed_event_source_falls_back_to_default_without_retargeting_tabs(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, resource("demo"), session::ConsoleHandle::channel().0);
+            let epoch = s.incus.remote_epoch;
+            s.replace_remotes(
+                vec![incus_remote::Entry {
+                    name: "inm-missing-test-default".into(),
+                    address: "unix://invalid".into(),
+                    default: true,
+                }],
+                w,
+                cx,
+            );
+            assert_eq!(s.incus.current_remote, "inm-missing-test-default");
+            assert!(!s.apply_list(epoch, Ok(vec![])));
+            assert!(!s.is_open(&resource("demo")));
+            assert!(!s.is_open(&s.incus_resource(&id("demo"))));
+            assert_eq!(s.active_tab().unwrap().serial, 1);
+            s.incus.remote = Err("cached".into());
+            s.refresh_connections(w, cx);
+            assert!(s.incus.remote.as_ref().is_err_and(|e| e != "cached"));
+        })
+    });
+}
+
+#[test]
+fn same_names_across_repeated_projects_use_both_remote_and_project() {
+    let mut rows = Vec::new();
+    for remote in ["home", "work"] {
+        for project in ["alpha", "beta"] {
+            rows.push(Resource::Incus {
+                remote: remote.into(),
+                vm: VmId {
+                    project: project.into(),
+                    name: "desktop".into(),
+                },
+            });
+        }
+    }
+    let labels = Resource::name_hints(rows.iter());
+    assert_eq!(labels[0].as_ref().unwrap(), "home/alpha");
+    assert_eq!(labels[3].as_ref().unwrap(), "work/beta");
+}
+
+#[gpui::test]
+fn pinyin_search_respects_sidebar_filters_and_global_palette_identity(cx: &mut TestAppContext) {
+    use navigation::Source;
+    let (view, cx) = cx.add_window_view(manager);
+    let rdp = rdp::Profile::new(None, "win-host", "张三", "北京", "办公").unwrap();
+    let vnc = vnc::Profile::new(None, "mac-host", "北京-Mac", "研发").unwrap();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp.items.push(rdp.clone());
+            s.vnc.items.push(vnc.clone());
+            let mut vm = s.incus.vms[0].clone();
+            vm.id.project = "北京".into();
+            vm.location = "上海".into();
+            s.set_vms(vec![vm]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-f b j");
+    assert_eq!(cx.update(|_, app| view.read(app).nav.rows.len()), 3);
+    click_ui(cx, "source-vnc");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.nav.rows.len(), 1);
+        assert!(matches!(&s.nav.rows[0].choice.id, Resource::Vnc(p) if p.id == vnc.id));
+    });
+    cx.simulate_keystrokes("cmd-p b e i j i n g");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        let palette = s.overlay.palette().unwrap();
+        assert_eq!(palette.rows.len(), 3);
+        assert!(matches!(&palette.selected, Some(Resource::Rdp(p)) if p.id == rdp.id));
+        assert!(s.nav.source == Source::Vnc);
+        assert_eq!(s.filter, "bj");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            s.nav.source = Source::All;
+            for (term, kind) in [
+                ("shanghai", Source::Incus),
+                ("zhangsan", Source::Rdp),
+                ("yanfa", Source::Vnc),
+            ] {
+                s.filter = term.into();
+                s.rebuild_sidebar();
+                assert_eq!(s.nav.rows.len(), 1, "{term}");
+                assert!(kind.includes(s.nav.rows[0].key.as_ref().unwrap()));
+            }
+        })
     });
 }

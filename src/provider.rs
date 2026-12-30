@@ -44,6 +44,60 @@ impl Resource {
             Self::Rdp(p) => format!("{} · {} @ {}", self.group(), p.username, p.address).into(),
         }
     }
+    // Prefer the provider for cross-provider collisions, then the address,
+    // account or project. An abbreviated hint must still distinguish peers.
+    fn qualifiers(&self) -> [&str; 3] {
+        match self {
+            Self::Incus { remote, vm } => ["Incus", remote, &vm.project],
+            Self::Rdp(p) => ["RDP", &p.address, &p.username],
+            Self::Vnc(p) => ["VNC", &p.address, &p.group],
+        }
+    }
+
+    pub fn name_hints<'a>(items: impl Iterator<Item = &'a Self>) -> Vec<Option<SharedString>> {
+        use std::collections::HashMap;
+        let mut groups = HashMap::<String, Vec<_>>::new();
+        let mut hints = Vec::new();
+        for id in items {
+            groups
+                .entry(id.name().to_lowercase())
+                .or_default()
+                .push((hints.len(), id));
+            hints.push(None);
+        }
+        for group in groups.values().filter(|group| group.len() > 1) {
+            let mut counts = HashMap::new();
+            let mut pairs = HashMap::new();
+            for (_, id) in group {
+                let labels = id.qualifiers();
+                *pairs.entry((labels[1], labels[2])).or_insert(0) += 1;
+                for label in labels {
+                    *counts.entry(label).or_insert(0) += 1;
+                }
+            }
+            for (position, &(index, id)) in group.iter().enumerate() {
+                let [kind, first, second] = id.qualifiers();
+                let label = [kind, first, second]
+                    .into_iter()
+                    .find(|s| !s.is_empty() && counts[s] == 1)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if pairs[&(first, second)] > 1 || second.is_empty() {
+                            format!("#{} {kind}", position + 1)
+                        } else {
+                            match id {
+                                Self::Incus { .. } => format!("{first}/{second}"),
+                                Self::Rdp(_) => format!("{second}@{first}"),
+                                Self::Vnc(_) => format!("{second} · {first}"),
+                            }
+                        }
+                    });
+                hints[index] = Some(label.into());
+            }
+        }
+        hints
+    }
+
     pub fn element_id(&self, prefix: &str) -> SharedString {
         match self {
             Self::Incus { remote, vm } => {
@@ -59,8 +113,17 @@ impl Resource {
 pub struct Choice {
     pub id: Resource,
     pub state: Option<Status>,
+    pub location: Option<SharedString>,
 }
 impl Choice {
+    pub fn direct(id: Resource) -> Self {
+        Self {
+            id,
+            state: None,
+            location: None,
+        }
+    }
+
     pub fn available(&self) -> bool {
         matches!(self.state, None | Some(Status::Running))
     }

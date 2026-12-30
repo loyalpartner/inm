@@ -87,7 +87,9 @@ impl Workspace {
         if active {
             if matches!(
                 self.overlay,
-                Overlay::ContextMenu { .. } | Overlay::RemoteSwitcher
+                Overlay::ContextMenu { .. }
+                    | Overlay::ProfileMenu { .. }
+                    | Overlay::SidebarMenu(..)
             ) {
                 self.dismiss_overlay(window);
             }

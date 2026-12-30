@@ -50,6 +50,13 @@ pub struct Entry {
     pub default: bool,
 }
 
+impl Entry {
+    // The CLI default flag is a preference, not part of the server identity.
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.name == other.name && self.address == other.address
+    }
+}
+
 pub fn list_remotes() -> Result<Vec<Entry>, String> {
     let config = load_config()?;
     let default = config.default_remote.as_deref().unwrap_or("local");

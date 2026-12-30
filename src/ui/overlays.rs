@@ -73,6 +73,10 @@ impl Workspace {
                 }))
         };
 
+        let bookmark = self.vm_key(&self.incus.current_remote, &id);
+        let favorite = bookmark
+            .as_ref()
+            .is_some_and(|k| self.nav.activity.favorites.contains(k));
         let id_console = id.clone();
         let id_rdp = id.clone();
         let id_vnc = id.clone();
@@ -85,8 +89,8 @@ impl Workspace {
         // Keep the menu on screen: anchored at the pointer it would otherwise
         // hang off the bottom for rows near the end of a long sidebar, leaving
         // its last items clipped and unclickable.
-        const MENU_SIZE: (f32, f32) = (186.0, 210.0);
-        // Rows are text_sm + px_3/py_1; six of them plus one divider add up
+        const MENU_SIZE: (f32, f32) = (186.0, 242.0);
+        // Rows are text_sm + px_3/py_1; seven of them plus one divider add up
         // to MENU_SIZE.1 above, so this is that same per-row figure.
         const ROW_HEIGHT: f32 = 32.0;
         const SUBMENU_SIZE: (f32, f32) = (110.0, 108.0);
@@ -227,6 +231,29 @@ impl Workspace {
                                         })),
                                 )
                                 .child(div().my_1().h(px(1.0)).bg(theme::border()))
+                                .when_some(bookmark, |menu, key| {
+                                    menu.child(item(
+                                        if favorite {
+                                            "取消收藏".into()
+                                        } else {
+                                            "添加收藏".into()
+                                        },
+                                        "favorite",
+                                        true,
+                                        true,
+                                        Box::new(move |s, _, cx| {
+                                            s.overlay = Overlay::None;
+                                            s.record_activity(
+                                                crate::navigation::Change::Favorite(
+                                                    key.clone(),
+                                                    !favorite,
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
                                 .child(item(
                                     if running {
                                         "重命名（需先停止）".into()
@@ -508,7 +535,8 @@ impl Workspace {
                                 .border_color(theme::accent())
                                 .text_sm()
                                 .text_color(theme::text())
-                                .child(name),
+                                .cursor_text()
+                                .child(super::input_text(name, "新名称", Some(&self.rename_focus))),
                         )
                         .child(
                             div()
@@ -522,12 +550,14 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let matches = self.palette_matches();
-        let palette = self.overlay.palette();
-        let selected = palette.and_then(|p| p.position(&matches));
-        let missing = palette.is_some_and(|p| p.selected.is_some()) && selected.is_none();
-        let query = palette.map(|p| p.query.clone()).unwrap_or_default();
+    pub(crate) fn render_palette(
+        &self,
+        palette: &crate::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = palette.position();
+        let missing = palette.selected.is_some() && selected.is_none();
+        let query = palette.query.clone();
 
         div()
             .absolute()
@@ -554,6 +584,7 @@ impl Workspace {
                         }),
                     )
                     .w(px(520.0))
+                    .max_w(gpui::relative(0.95))
                     .flex()
                     .flex_col()
                     .rounded_lg()
@@ -568,28 +599,29 @@ impl Workspace {
                             .py_2()
                             .border_b_1()
                             .border_color(theme::border())
-                            .text_color(if query.is_empty() {
-                                theme::faint()
-                            } else {
-                                theme::text()
-                            })
+                            .text_color(theme::text())
                             .flex()
-                            .flex_row()
-                            .justify_between()
+                            .gap_2()
                             .items_center()
-                            .child(if query.is_empty() {
-                                "跳转到虚拟机或远程桌面…".to_string()
-                            } else {
-                                query
-                            })
+                            .child(div().min_w_0().flex_1().child(super::input_text(
+                                query,
+                                "跳转到虚拟机或远程桌面…",
+                                Some(&self.palette_focus),
+                            )))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(theme::faint())
-                                    .child(if missing {"列表已变更，请重新选择"}else{"⌃P/⌃N 选择 · ⏎ 打开"}),
+                                    .child(if missing {
+                                        "列表已变更，请重新选择"
+                                    } else {
+                                        "⌃P/⌃N 选择 · ⏎ 打开"
+                                    }),
                             ),
                     )
-                    .children(matches.into_iter().enumerate().map(|(i, vm)| {
+                    .children(palette.rows.iter().enumerate().map(|(i, vm)| {
+                        let vm = vm.clone();
                         let is_selected = Some(i) == selected;
                         let running = vm.available();
 
@@ -606,21 +638,30 @@ impl Workspace {
                             .when(is_selected, |s| s.bg(theme::selected()))
                             .hover(|s| s.bg(theme::hover()))
                             .when_some(vm.state, |row, state| row.child(status_dot(state)))
-                            .when(matches!(&vm.id, crate::Resource::Rdp(p) if self.rdp.activity.favorites.contains(&p.id)), |row| {
-                                row.child(div().text_sm().text_color(gpui::rgb(0xe4b452)).child("★"))
-                            })
+                            .when(
+                                self.nav_key(&vm.id)
+                                    .is_some_and(|k| self.nav.activity.favorites.contains(&k)),
+                                |row| {
+                                    row.child(
+                                        div().text_sm().text_color(gpui::rgb(0xe4b452)).child("★"),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(if running { theme::text() } else { theme::dim() })
+                                    .truncate()
                                     .child(vm.id.name()),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::faint())
+                                    .max_w(gpui::relative(0.60))
+                                    .truncate()
                                     .child(vm.id.detail()),
                             )
                             .on_click(cx.listener(move |state, _, window, cx| {
@@ -630,98 +671,91 @@ impl Workspace {
             )
     }
 
-    /// A small dropdown under the sidebar header listing every remote from
-    /// `config.yml`. Deliberately simpler than the palette — no search, no
-    /// keyboard nav — since it's a short, low-frequency list.
-    pub(crate) fn render_remote_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .child(
-                div()
-                    .on_mouse_down_out(cx.listener(|state, _, window, cx| {
-                        state.dismiss_overlay(window);
-                        cx.notify();
-                    }))
-                    .absolute()
-                    .id("remote-list")
-                    .max_h(gpui::relative(0.8))
-                    .overflow_y_scroll()
-                    .top(px(40.0))
-                    .left(px(12.0))
-                    .w(px(180.0))
-                    .flex()
-                    .flex_col()
-                    .py_1()
-                    .rounded_lg()
-                    .bg(theme::panel())
-                    .border_1()
-                    .border_color(theme::border())
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .id("manage-remotes")
-                            .debug_selector(|| "manage-remotes".into())
-                            .px_3()
-                            .py_2()
-                            .flex_shrink_0()
-                            .text_sm()
-                            .cursor_pointer()
-                            .text_color(theme::accent())
-                            .hover(|s| s.bg(theme::hover()))
-                            .child("管理远端…")
-                            .on_click(
-                                cx.listener(|state, _, window, cx| state.open_remotes(window, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("all-remotes")
-                            .debug_selector(|| "all-remotes".into())
-                            .px_3()
-                            .py_1p5()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(if self.inventory.all {
-                                theme::accent()
-                            } else {
-                                theme::text()
-                            })
-                            .hover(|s| s.bg(theme::hover()))
-                            .child("全部远端")
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.dismiss_overlay(w);
-                                s.show_inventory(true, cx);
-                                s.refresh(w, cx);
-                            })),
-                    )
-                    .children(self.incus.remotes.iter().map(|entry| {
-                        let name = SharedString::from(entry.name.clone());
-                        let is_current = !self.inventory.all && name == self.incus.current_remote;
-                        let name_for_click = name.clone();
-                        div()
-                            .id(SharedString::from(format!("remote-{name}")))
-                            .debug_selector(|| format!("remote-{name}"))
-                            .flex_shrink_0()
-                            .truncate()
-                            .px_3()
-                            .py_1p5()
-                            .text_sm()
-                            .cursor_pointer()
-                            .text_color(if is_current {
-                                theme::accent()
-                            } else {
-                                theme::text()
-                            })
-                            .hover(|s| s.bg(theme::hover()))
-                            .child(name)
-                            .on_click(cx.listener(move |state, _, window, cx| {
-                                state.switch_remote(name_for_click.clone(), window, cx);
-                            }))
-                    })),
-            )
+    pub(crate) fn render_profile_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let Overlay::ProfileMenu { target, at } = &self.overlay else {
+            return None;
+        };
+        let key = self.nav_key(target)?;
+        let open = target.clone();
+        let edit = target.clone();
+        let favorite = self.nav.activity.favorites.contains(&key);
+        let viewport = window.viewport_size();
+        let left = f32::from(at.x).min((f32::from(viewport.width) - 186.).max(0.));
+        let top = f32::from(at.y).min((f32::from(viewport.height) - 110.).max(0.));
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .text_sm()
+                .text_color(theme::text())
+                .hover(|s| s.bg(theme::selected()))
+                .child(label)
+        };
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .child(
+                    div()
+                        .id("profile-menu")
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(186.))
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme::panel())
+                        .border_1()
+                        .border_color(theme::border())
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+                            s.dismiss_overlay(w);
+                            cx.notify();
+                        }))
+                        .child(item("menu-open", "打开远程桌面").on_click(cx.listener(
+                            move |s, _, w, cx| {
+                                s.overlay = Overlay::None;
+                                s.open_resource(&open, w, cx);
+                            },
+                        )))
+                        .child(item("menu-edit", "编辑连接…").on_click(cx.listener(
+                            move |s, _, w, cx| match &edit {
+                                crate::Resource::Rdp(p) => s.open_rdp(Some(p), None, w, cx),
+                                crate::Resource::Vnc(p) => s.open_vnc(Some(p), w, cx),
+                                crate::Resource::Incus { .. } => (),
+                            },
+                        )))
+                        .child(
+                            item(
+                                "menu-favorite",
+                                if favorite {
+                                    "取消收藏"
+                                } else {
+                                    "添加收藏"
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    s.overlay = Overlay::None;
+                                    s.record_activity(
+                                        crate::navigation::Change::Favorite(key.clone(), !favorite),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                ),
+        )
     }
 }

@@ -1,45 +1,14 @@
 use super::direct::{DialogMode, DirectDialog, Protocol};
-use super::remotes::button;
+use crate::navigation::{Change, Key};
 use crate::profiles::Action;
-use crate::rdp::{Activity, Change};
 use crate::rdp_credentials::Request;
-use crate::{Overlay, Resource, Workspace, rdp::Profile, rdp_session, theme};
-use gpui::{
-    AppContext, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, relative,
-};
+use crate::{Overlay, Resource, Workspace, rdp::Profile, rdp_session};
+use gpui::{Context, Window};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum RdpSection {
-    #[default]
-    All,
-    Favorites,
-    Recent,
-}
-
-struct ProfileTip(SharedString);
-
-impl gpui::Render for ProfileTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_2()
-            .max_w(px(440.))
-            .rounded_md()
-            .shadow_lg()
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::panel())
-            .text_xs()
-            .text_color(theme::text())
-            .child(self.0.clone())
-    }
-}
-
 impl Workspace {
-    fn profile_tab(&self, id: uuid::Uuid) -> Option<&crate::ConsoleTab> {
+    pub(super) fn profile_tab(&self, id: uuid::Uuid) -> Option<&crate::ConsoleTab> {
         self.tabs
             .iter()
             .find(|t| matches!(&t.id, Resource::Rdp(p) if p.id == id))
@@ -147,22 +116,15 @@ impl Workspace {
                     }
                 };
                 let id = prepared.profile.id;
-                let saved = matches!(action, Action::Save | Action::SaveConnect);
-                let previous = s.rdp.items.iter().find(|p| p.id == id);
-                let added = saved && previous.is_none();
-                let forget = action == Action::Delete
-                    || (saved && previous.is_some_and(|p| !p.same_target(&prepared.profile)));
-                // The keychain task cloned the profile list before awaiting the
-                // system prompt. Keep any activity recorded while it was open.
-                s.rdp.items = provider.items;
-                s.rdp.collapsed = provider.collapsed;
-                s.rdp.activity.retain_profiles(&s.rdp.items);
-                if added || s.rdp.items.is_empty() {
-                    s.rdp_section = RdpSection::All;
-                }
-                if forget {
-                    s.rdp.activity.recent.retain(|v| *v != id);
-                    s.record_activity(Change::Forget(id), cx);
+                // A one-off connection never changes the saved profiles or
+                // commits pending ranking changes to the visible sidebar.
+                if action != Action::Connect {
+                    let previous = s.rdp.items.iter().find(|p| p.id == id);
+                    let added = previous.is_none() && action != Action::Delete;
+                    let forget = action == Action::Delete
+                        || previous.is_some_and(|p| !p.same_target(&prepared.profile));
+                    s.rdp.items = provider.items;
+                    s.profile_changed(Key::Rdp(id), added, forget, cx);
                 }
                 if let Some(warning) = prepared.warning {
                     s.report_error(warning)
@@ -418,279 +380,6 @@ impl Workspace {
         tab.handle.send_input(crate::InputEvent::Shutdown);
         self.end_session(serial);
         cx.notify();
-    }
-
-    // Preserve click and connection order even if disk writes complete slowly.
-    fn record_activity(&mut self, change: Change, cx: &mut Context<Self>) {
-        let Some(path) = self.rdp.profiles_path().map(ToOwned::to_owned) else {
-            return;
-        };
-        let previous = self.rdp_activity_write.take();
-        self.rdp_activity_write = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move { Activity::update(&path, change) })
-                .await;
-            this.update(cx, |s, cx| {
-                match result {
-                    Ok(mut activity) => {
-                        activity.retain_profiles(&s.rdp.items);
-                        s.rdp.activity = activity;
-                    }
-                    Err(e) => s.report_error(format!("RDP 收藏与最近记录未更新 · {e}")),
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    fn clear_recent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.release_input();
-        cx.spawn_in(w, async move |this, cx| {
-            let answer = cx.prompt(
-                gpui::PromptLevel::Warning,
-                "清空最近连接？",
-                Some("已保存的配置、收藏和正在使用的会话都会保留。"),
-                &["取消", "清空"],
-            );
-            if matches!(answer.await, Ok(1)) {
-                this.update(cx, |s, cx| s.record_activity(Change::ClearRecent, cx))
-                    .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn rdp_sections(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .pb_1()
-            .flex_shrink_0()
-            .children(
-                [
-                    ("rdp-all", "全部", RdpSection::All),
-                    ("rdp-favorites", "收藏", RdpSection::Favorites),
-                    ("rdp-recent", "最近", RdpSection::Recent),
-                ]
-                .into_iter()
-                .map(|(id, name, section)| {
-                    button(id, name, false)
-                        .text_color(theme::dim())
-                        .when(self.rdp_section == section, |el| {
-                            el.bg(theme::selected()).text_color(theme::text())
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.rdp_section = section;
-                            cx.notify();
-                        }))
-                }),
-            )
-            .child(div().flex_1())
-            .when(
-                self.rdp_section == RdpSection::Recent
-                    && !self.rdp.activity.recent.is_empty()
-                    && self.filter.is_empty(),
-                |el| {
-                    el.child(
-                        button("rdp-clear-recent", "清空", false)
-                            .on_click(cx.listener(|s, _, w, cx| s.clear_recent(w, cx))),
-                    )
-                },
-            )
-    }
-
-    pub(crate) fn visible_profiles(&self, needle: &str) -> Vec<&Profile> {
-        let mut profiles: Vec<_> = self
-            .rdp
-            .items
-            .iter()
-            .filter(|p| {
-                p.matches(needle)
-                    && match self.rdp_section {
-                        RdpSection::All => true,
-                        RdpSection::Favorites => self.rdp.activity.favorites.contains(&p.id),
-                        RdpSection::Recent => self.rdp.activity.recent.contains(&p.id),
-                    }
-            })
-            .collect();
-        if self.rdp_section == RdpSection::Recent {
-            profiles.sort_by_key(|p| self.rdp.activity.recent_index(p.id));
-        }
-        profiles
-    }
-
-    pub(super) fn render_rdp_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let needle = self.filter.to_lowercase();
-        let mut last = None;
-        let mut rows = div()
-            .id("rdp-profiles")
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .min_h_0();
-        let profiles = self.visible_profiles(&needle);
-        if profiles.is_empty() && !self.rdp.items.is_empty() {
-            let hint = match self.rdp_section {
-                _ if !needle.is_empty() => "没有匹配的连接",
-                RdpSection::Favorites => "点击连接旁的 ☆ 添加收藏",
-                _ => "连接已保存的桌面后会显示在这里",
-            };
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child(hint),
-            );
-        }
-        for p in profiles {
-            let grouped = self.rdp_section == RdpSection::All;
-            let collapsed = grouped && needle.is_empty() && self.rdp.collapsed.contains(&p.group);
-            if grouped && last != Some(&p.group) && !p.group.is_empty() {
-                let group = p.group.clone();
-                rows = rows.child(
-                    div()
-                        .id(SharedString::from(format!("rdp-group-{group}")))
-                        .px_3()
-                        .py_1()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(theme::dim())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::hover()))
-                        .child(format!("{}  {group}", if collapsed { "▸" } else { "▾" }))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if !s.rdp.collapsed.remove(&group) {
-                                s.rdp.collapsed.insert(group.clone());
-                            }
-                            cx.notify()
-                        })),
-                );
-            }
-            last = Some(&p.group);
-            if collapsed {
-                continue;
-            }
-            let id = p.id;
-            let detail: SharedString =
-                format!("{}\n{} @ {}", p.title(), p.username, p.address).into();
-            let favorite = self.rdp.activity.favorites.contains(&id);
-            let profile = p.clone();
-            let edit = profile.clone();
-            let tab = self.profile_tab(p.id);
-            let active = tab.is_some_and(|tab| self.active.as_ref() == Some(&tab.id));
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .pl_3()
-                    .pr_1()
-                    .py_1()
-                    .when(active, |el| el.bg(theme::selected()))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("rdp-{}", p.id)))
-                            .tooltip(move |_, cx| cx.new(|_| ProfileTip(detail.clone())).into())
-                            .flex_1()
-                            .pr_1()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(theme::text())
-                            .hover(|s| s.text_color(theme::accent()))
-                            .child(div().truncate().whitespace_normal().line_clamp(1).child(
-                                format!(
-                                    "{}{}",
-                                    match tab {
-                                        Some(t) if t.disconnected.is_some() => "○  ",
-                                        Some(t) if t.reconnecting.is_some() => "↻  ",
-                                        Some(_) => "●  ",
-                                        None => "",
-                                    },
-                                    p.title()
-                                ),
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .whitespace_normal()
-                                    .line_clamp(1)
-                                    .text_color(theme::dim())
-                                    .child(format!("{} @ {}", p.username, p.address)),
-                            )
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.open_profile(&profile, w, cx)),
-                            ),
-                    )
-                    .child(
-                        button(
-                            format!("favorite-{id}"),
-                            if favorite { "★" } else { "☆" },
-                            false,
-                        )
-                        .text_sm()
-                        .px_1()
-                        .text_color(if favorite {
-                            gpui::rgb(0xe4b452)
-                        } else {
-                            theme::dim()
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.record_activity(Change::Favorite(id, !favorite), cx)
-                        })),
-                    )
-                    .child(button(format!("edit-{}", p.id), "编辑", false).on_click(
-                        cx.listener(move |s, _, w, cx| s.open_rdp(Some(&edit), None, w, cx)),
-                    )),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .max_h(relative(if !self.vnc.items.is_empty() {
-                0.35
-            } else if self.incus.vms.len() <= 2 {
-                0.65
-            } else {
-                0.45
-            }))
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .pl_3()
-                    .pr_1()
-                    .py_2()
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child("RDP · 远程桌面")
-                    .child(
-                        button("rdp-add", "＋ 连接", false)
-                            .on_click(cx.listener(|s, _, w, cx| s.open_rdp(None, None, w, cx))),
-                    ),
-            )
-            .when(!self.rdp.items.is_empty(), |el| {
-                el.child(self.rdp_sections(cx))
-            })
-            .when_some(self.rdp.error.clone(), |el, e| {
-                el.child(div().px_3().text_xs().text_color(theme::danger()).child(e))
-            })
-            .child(rows)
     }
 
     pub(super) fn answer_certificate(&mut self, serial: u64, trust: bool, cx: &mut Context<Self>) {

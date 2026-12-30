@@ -6,6 +6,7 @@ mod incus;
 mod incus_remote;
 mod input_source;
 mod inventory;
+mod navigation;
 mod profiles;
 mod provider;
 mod rdp;
@@ -137,39 +138,9 @@ mod theme {
         rgb(0x2d2d2e)
     }
 
-    /// The same colour at a given alpha, for group fills.
+    /// The same colour at a given alpha.
     pub fn tint(color: Rgba, alpha: f32) -> Rgba {
         Rgba { a: alpha, ..color }
-    }
-
-    /// A stable colour per project, so a group keeps its identity across
-    /// restarts and never depends on tab order.
-    pub fn group(project: &str) -> Rgba {
-        const PALETTE: [u32; 8] = [
-            0x5b9bd5, // blue
-            0x57a773, // green
-            0xd08770, // orange
-            0xb48ead, // purple
-            0xd6a44c, // yellow
-            0xc9737e, // red
-            0x4fb0c6, // cyan
-            0x9aa0a6, // grey
-        ];
-        let hash = project.bytes().fold(0usize, |acc, b| {
-            acc.wrapping_mul(31).wrapping_add(b as usize)
-        });
-        rgb(PALETTE[hash % PALETTE.len()])
-    }
-}
-
-/// The running/stopped indicator shared by the sidebar and the palette.
-/// Fold or unfold `key` in a collapsed-set.
-fn toggle_collapsed(list: &mut Vec<SharedString>, key: &SharedString) {
-    match list.iter().position(|p| p == key) {
-        Some(pos) => {
-            list.remove(pos);
-        }
-        None => list.push(key.clone()),
     }
 }
 
@@ -226,19 +197,21 @@ impl ConsoleTab {
     }
 }
 
-/// Quick-open state: a substring query over "project/name" plus the row the
-/// arrow keys have landed on.
+/// Snapshot the global search results so a video repaint or a cursor blink
+/// never looks up and sorts every configured machine.
+#[derive(Default)]
 struct Palette {
     query: String,
+    rows: Vec<Choice>,
     /// The highlighted resource itself. An index would silently point at a different
     /// machine when the background refresh reorders the matches.
     selected: Option<Resource>,
 }
 
 impl Palette {
-    fn position(&self, rows: &[Choice]) -> Option<usize> {
+    fn position(&self) -> Option<usize> {
         let id = self.selected.as_ref()?;
-        rows.iter().position(|row| &row.id == id)
+        self.rows.iter().position(|row| &row.id == id)
     }
 }
 
@@ -301,8 +274,12 @@ enum Overlay {
     },
     /// Quick-open palette (⌘P).
     Palette(Palette),
-    /// The sidebar header's remote list.
-    RemoteSwitcher,
+    /// Sidebar popover anchored to the clicked control.
+    SidebarMenu(ui::SidebarMenu, gpui::Pixels),
+    ProfileMenu {
+        target: Resource,
+        at: gpui::Point<gpui::Pixels>,
+    },
     Tools(Box<ui::Tools>),
     Fullscreen(ui::FullscreenMenu),
     Remotes(Box<ui::RemoteManager>),
@@ -365,16 +342,11 @@ struct IncusProvider {
     changing: HashSet<(SharedString, VmId)>,
     details_seq: u64,
     vms: Vec<Vm>,
-    collapsed: Vec<SharedString>,
-    /// `vms` grouped by project and filtered, cached because `render` runs on
-    /// every delivered video frame while this only changes on a refresh or a
-    /// filter edit.
-    grouped: Vec<inventory::Group>,
     /// Remotes read from the `incus` CLI's own `config.yml` (only the ones
     /// that are actual Incus servers, not plain image servers).
     remotes: Vec<incus_remote::Entry>,
     /// Which remote is currently active — starts at `config.yml`'s
-    /// `default-remote`, changeable from the sidebar header.
+    /// `default-remote`, changeable in remote management.
     current_remote: SharedString,
     /// Bumped on every remote switch so a still-running event listener from
     /// the previous remote knows to stop instead of reporting events for a
@@ -393,8 +365,7 @@ struct Workspace {
     inventory: inventory::Inventory,
     vnc: vnc::VncProvider,
     rdp: rdp::RdpProvider,
-    rdp_section: ui::RdpSection,
-    rdp_activity_write: Option<gpui::Task<()>>,
+    nav: navigation::Navigation,
     next_session: u64,
     wanted: Option<u64>,
     /// Open console tabs, in tab-bar order.
@@ -434,8 +405,6 @@ struct Workspace {
     /// Only release keys/buttons actually sent to the current guest.
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<i32>,
-    /// Tab groups (by project) the user folded away.
-    collapsed_groups: Vec<SharedString>,
     /// Whichever menu or dialog is up, if any.
     overlay: Overlay,
     rename_focus: gpui::FocusHandle,
@@ -489,8 +458,6 @@ impl Workspace {
                 changing: HashSet::new(),
                 details_seq: 0,
                 vms: Vec::new(),
-                collapsed: Vec::new(),
-                grouped: Vec::new(),
                 remotes,
                 current_remote: name.into(),
                 remote_epoch: 0,
@@ -506,8 +473,7 @@ impl Workspace {
             active: None,
             vnc: Default::default(),
             rdp: Default::default(),
-            rdp_section: Default::default(),
-            rdp_activity_write: None,
+            nav: Default::default(),
             connecting: Vec::new(),
             filter: String::new(),
             messages: Vec::new(),
@@ -523,7 +489,6 @@ impl Workspace {
             held_capslock: false,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            collapsed_groups: Vec::new(),
             overlay: Overlay::None,
             rename_focus: cx.focus_handle(),
             palette_focus: cx.focus_handle(),
@@ -580,11 +545,7 @@ impl Workspace {
         match result {
             Ok(vms) => self.set_vms(vms),
             Err(msg) => {
-                let text = if self.inventory.all {
-                    format!("{} · {msg}", self.incus.current_remote)
-                } else {
-                    msg
-                };
+                let text = format!("{} · {msg}", self.incus.current_remote);
                 self.push_message(text.into(), Severity::ListError);
             }
         }
@@ -596,7 +557,7 @@ impl Workspace {
         self.dismiss_overlay(window);
         cx.notify();
         if self.incus.current_remote == name && self.incus.remote.is_ok() {
-            self.show_inventory(false, cx);
+            self.refresh_inventory(window, cx);
             return;
         }
         let remote = match self.configured_remote(&name) {
@@ -606,8 +567,8 @@ impl Workspace {
                 return;
             }
         };
-        self.show_inventory(false, cx);
         self.activate_remote(name, Ok(remote), window, cx);
+        self.reload_inventory(cx);
     }
 
     fn activate_remote(
@@ -625,14 +586,10 @@ impl Workspace {
         self.incus.refreshing = false;
         self.incus.refresh_again = false;
 
-        if !self.inventory.all {
-            self.incus.collapsed.clear();
-        }
-
         self.incus.vms.clear();
         self.messages.retain(|m| m.severity != Severity::ListError);
         self.incus.current_remote = name;
-        self.regroup();
+        self.rebuild_sidebar();
         self.incus.remote_epoch += 1;
         self.refresh(window, cx);
         self.start_event_listener(window, cx);
@@ -842,7 +799,9 @@ impl Workspace {
             Overlay::None => false,
             // Menus dismiss without disturbing focus; dialogs took it, so
             // they hand it back to the console.
-            Overlay::ContextMenu { .. } | Overlay::RemoteSwitcher => true,
+            Overlay::ContextMenu { .. }
+            | Overlay::ProfileMenu { .. }
+            | Overlay::SidebarMenu(..) => true,
             Overlay::Fullscreen(_) => {
                 self.fullscreen.hide();
                 true
@@ -925,6 +884,7 @@ impl Workspace {
         if !self.incus.changing.insert(target_key.clone()) {
             return;
         }
+        let bookmark = self.vm_key(&target_key.0, &id);
         cx.spawn_in(window, async move |this, cx| {
             let (target, name) = (id.clone(), new_name.clone());
             let result = crate::session::runtime()
@@ -932,6 +892,11 @@ impl Workspace {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update_in(cx, |state, window, cx| {
+                if result.is_ok()
+                    && let Some(key) = bookmark
+                {
+                    state.record_activity(navigation::Change::RenameVm(key, new_name), cx);
+                }
                 state.finish_vm_action(target_key, epoch, result, window, cx);
             })
             .ok();
@@ -1193,15 +1158,11 @@ impl Workspace {
             scroll_remainder: 0.0,
             horizontal_remainder: 0.0,
         };
-        // Keep a project's tabs adjacent so groups stay
-        // contiguous, the way Chrome moves a tab into its
-        // group rather than leaving it stranded.
         let previous = retry.and_then(|old| {
             self.tabs
                 .iter()
                 .position(|t| t.serial == old && t.disconnected.is_some())
         });
-        let mut slot = None;
         if let Some(index) = previous {
             // end_session already retired the frame and released input.
             // Avoid activating a neighbouring tab for a single update.
@@ -1211,17 +1172,9 @@ impl Workspace {
                     *pane = serial;
                 }
             }
-            if old.id.group() == id.group() {
-                slot = Some(index);
-            }
             old.handle.stop();
         }
-        let index = slot.unwrap_or_else(|| {
-            self.tabs
-                .iter()
-                .rposition(|t| t.id.group() == id.group())
-                .map_or(self.tabs.len(), |last| last + 1)
-        });
+        let index = previous.unwrap_or(self.tabs.len());
         self.tabs.insert(index, tab);
         // The user may now be typing into a dialog or have selected a different tab.
         if self.wanted == Some(serial) || self.active.is_none() {
@@ -1269,11 +1222,16 @@ impl Workspace {
                             tab.monitor = tab.default_monitor();
                         }
                         let tab = &mut state.tabs[index];
-                        if tab.frame.is_none() {
+                        let first = !std::mem::replace(&mut tab.received_frame, true);
+                        let visit = first.then(|| tab.id.clone());
+                        if first {
                             state.history.log(serial, &tab.id, "已收到首帧");
                         }
                         tab.frames.delivered();
                         let previous = tab.frame.replace(image);
+                        if let Some(id) = visit {
+                            state.record_console_frame(id, cx);
+                        }
                         // Each frame is a distinct RenderImage, so its
                         // atlas entry must be released explicitly or the
                         // sprite atlas grows without bound — but not
@@ -1715,6 +1673,14 @@ impl Workspace {
         }
     }
 
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        if !self.sidebar_visible && self.filter_focus.is_focused(window) {
+            window.focus(&self.console_focus);
+        }
+        cx.notify();
+    }
+
     /// App-level shortcuts. Cmd is the modifier because Linux guests almost
     /// never need Super combos, so nothing useful is stolen from them.
     /// Returns true when the key was consumed and must not reach the guest.
@@ -1757,18 +1723,18 @@ impl Workspace {
             }
             Shortcut::Copy => self.screenshot(Screenshot::Copy, window, cx),
             Shortcut::Save => self.screenshot(Screenshot::Save, window, cx),
-            Shortcut::Refresh => self.refresh_inventory(window, cx),
+            Shortcut::Refresh => self.refresh_connections(window, cx),
             Shortcut::Sidebar if self.fullscreen.active => self.toggle_toolbar(cx),
-            Shortcut::Sidebar => {
-                self.sidebar_visible = !self.sidebar_visible;
-                cx.notify();
-            }
+            Shortcut::Sidebar => self.toggle_sidebar(window, cx),
             Shortcut::Search if !self.fullscreen.active => {
                 self.sidebar_visible = true;
                 window.focus(&self.filter_focus);
                 cx.notify();
             }
             Shortcut::Palette | Shortcut::Search => self.open_palette(window, cx),
+            Shortcut::New if self.nav.source == navigation::Source::Vnc => {
+                self.open_vnc(None, window, cx)
+            }
             Shortcut::New => self.open_rdp(None, None, window, cx),
         }
         true
@@ -1776,20 +1742,10 @@ impl Workspace {
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_input();
-        self.overlay = Overlay::Palette(Palette {
-            query: String::new(),
-            selected: None,
-        });
-        self.select_first_match();
+        self.overlay = Overlay::Palette(Palette::default());
+        self.refresh_palette();
         window.focus(&self.palette_focus);
         cx.notify();
-    }
-
-    fn select_first_match(&mut self) {
-        let first = self.palette_matches().into_iter().next().map(|row| row.id);
-        if let Some(palette) = self.overlay.palette_mut() {
-            palette.selected = first;
-        }
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1799,69 +1755,15 @@ impl Workspace {
     }
 
     /// All providers participate in quick open. Show available targets first.
-    fn palette_matches(&self) -> Vec<Choice> {
-        let Some(palette) = self.overlay.palette() else {
-            return vec![];
-        };
-        let needle = palette.query.to_lowercase();
-        let mut matches: Vec<_> = self
-            .matching_vms(&needle)
-            .map(|(remote, vm)| Choice {
-                id: Resource::Incus {
-                    remote: remote.clone(),
-                    vm: vm.id.clone(),
-                },
-                state: Some(vm.state),
-            })
-            .chain(
-                self.rdp
-                    .items
-                    .iter()
-                    .filter(|p| p.matches(&needle))
-                    .map(|p| Choice {
-                        id: Resource::Rdp(Arc::new(p.clone())),
-                        state: None,
-                    }),
-            )
-            .chain(
-                self.vnc
-                    .items
-                    .iter()
-                    .filter(|p| p.matches(&needle))
-                    .map(|p| Choice {
-                        id: Resource::Vnc(Arc::new(p.clone())),
-                        state: None,
-                    }),
-            )
-            .collect();
-        // Rank before truncating so saved desktops are discoverable even
-        // when a large Incus inventory fills all twelve quick-open slots.
-        matches.sort_by_cached_key(|row| {
-            let exact = !needle.is_empty() && row.id.name().to_lowercase() == needle;
-            let (favorite, recent) = match &row.id {
-                Resource::Rdp(p) => (
-                    self.rdp.activity.favorites.contains(&p.id),
-                    self.rdp.activity.recent_index(p.id),
-                ),
-                _ => (false, None),
-            };
-            (
-                !row.available(),
-                !exact,
-                !favorite,
-                recent.unwrap_or(usize::MAX),
-            )
-        });
-        matches.truncate(12);
-        matches
-    }
-
     fn open_choice(&mut self, row: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         self.close_palette(window, cx);
-        match &row.id {
+        self.open_resource(&row.id, window, cx);
+    }
+    fn open_resource(&mut self, id: &Resource, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
             Resource::Vnc(profile) => self.open_vnc_profile(profile, window, cx),
             Resource::Rdp(profile) => self.open_profile(profile, window, cx),
-            Resource::Incus { .. } => self.open_vm_row(&row.id, window, cx),
+            Resource::Incus { .. } => self.open_vm_row(id, window, cx),
         }
     }
 
@@ -1893,25 +1795,22 @@ impl Workspace {
             || matches!((modified, key), (false, "up" | "down" | "enter"))
             || (m.control && matches!(key, "p" | "n"))
         {
-            let rows = self.palette_matches();
-            let Some(palette) = self.overlay.palette_mut() else {
-                return;
-            };
-            let current = palette.position(&rows);
+            let current = palette.position();
             if !modified && key == "enter" {
                 if let Some(i) = current {
-                    self.open_choice(&rows[i], window, cx);
+                    let row = palette.rows[i].clone();
+                    self.open_choice(&row, window, cx);
                 }
                 return;
             }
-            let last = rows.len().saturating_sub(1);
+            let last = palette.rows.len().saturating_sub(1);
             let index = match current {
                 None => 0,
                 Some(i) if cycle && i == last => 0,
                 Some(i) if !cycle && matches!(key, "up" | "p") => i.saturating_sub(1),
                 Some(i) => (i + 1).min(last),
             };
-            palette.selected = rows.get(index).map(|row| row.id.clone());
+            palette.selected = palette.rows.get(index).map(|row| row.id.clone());
             cx.notify();
             return;
         } else if !modified
@@ -1922,7 +1821,8 @@ impl Workspace {
         } else {
             return;
         }
-        self.select_first_match();
+        palette.selected = None;
+        self.refresh_palette();
         cx.notify();
     }
 
@@ -1942,7 +1842,7 @@ impl Workspace {
                 }
             }
         }
-        self.regroup();
+        self.rebuild_sidebar();
         cx.notify();
     }
 
@@ -1953,7 +1853,7 @@ impl Workspace {
             self.overlay = Overlay::None;
         }
         self.incus.vms = vms;
-        self.regroup();
+        self.rebuild_sidebar();
     }
 }
 
@@ -2025,18 +1925,17 @@ impl Render for Workspace {
             })
             .when(immersive, |el| el.child(self.render_fullscreen(window, cx)))
             .children(self.render_clipboard_progress(cx))
-            .when(self.overlay.palette().is_some(), |el| {
-                el.child(self.render_palette(cx))
+            .when_some(self.overlay.palette(), |el, palette| {
+                el.child(self.render_palette(palette, cx))
             })
             .children(self.render_context_menu(window, cx))
+            .children(self.render_profile_menu(window, cx))
             .children(self.render_details(cx))
             .children(self.render_rename(cx))
             .children(self.render_remotes(cx))
             .children(self.render_direct(cx))
             .children(self.render_tools(cx))
-            .when(matches!(self.overlay, Overlay::RemoteSwitcher), |el| {
-                el.child(self.render_remote_switcher(cx))
-            })
+            .children(self.render_sidebar_menu(window, cx))
     }
 }
 
@@ -2072,6 +1971,7 @@ fn main() {
                     );
                     state.rdp = rdp::RdpProvider::load();
                     state.vnc = vnc::VncProvider::open(profiles::config_path("vnc.json"));
+                    state.load_navigation();
                     state.load_bindings();
                     state.restore_workspace(remotes_loaded);
                     cx.on_app_quit(|s, _| {
@@ -2080,7 +1980,7 @@ fn main() {
                     })
                     .detach();
                     cx.on_release(|s, _| s.save_workspace()).detach();
-                    state.refresh(window, cx);
+                    state.refresh_inventory(window, cx);
                     state.start_event_listener(window, cx);
                     state.start_refresh_watchdog(window, cx);
                     state.watch_audio(cx);
@@ -2098,9 +1998,9 @@ fn main() {
                             // has to hand the user's own IME back.
                             state.release_on_blur();
                             state.held_modifiers = Default::default();
-                            cx.notify();
                             input_source::restore();
                         }
+                        cx.notify();
                     })
                     .detach();
                     // Focus the console up front so the shortcuts work before

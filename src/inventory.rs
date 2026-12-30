@@ -1,21 +1,14 @@
-//! In all-remotes mode one server keeps its event subscription. The remaining
+//! One server keeps its event subscription. The remaining
 //! servers are polled concurrently. A row always carries its own server name.
 use crate::{Remote, Resource, Vm, VmId, Workspace, incus, incus_remote, session};
 use futures::{StreamExt, stream};
 use gpui::{Context, SharedString, Window};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(super) struct Group {
-    pub remote: SharedString,
-    pub project: SharedString,
-    pub vms: Vec<Vm>,
-}
-
 type Snapshot = Result<(Arc<Remote>, Vec<Vm>), String>;
 
 #[derive(Default)]
 pub(super) struct Inventory {
-    pub all: bool,
     pub others: BTreeMap<SharedString, Snapshot>,
     generation: u64,
     worker: Option<tokio::task::AbortHandle>,
@@ -54,19 +47,27 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.incus.current_remote.clone();
+        let mut current = self.incus.current_remote.clone();
         let old = std::mem::replace(&mut self.incus.remotes, entries);
         let mut reload = false;
         for entry in &old {
-            let unchanged = self
-                .incus
-                .remotes
-                .iter()
-                .any(|r| r.name == entry.name && r.address == entry.address);
+            let unchanged = self.incus.remotes.iter().any(|r| r.same_target(entry));
             if !unchanged {
                 self.rekey_remote(&entry.name, None);
                 reload |= entry.name == current.as_ref();
             }
+        }
+        // An external CLI edit can remove the event source. Keep the old
+        // sessions detached and subscribe to the configured default, if any.
+        if !self
+            .incus
+            .remotes
+            .iter()
+            .any(|r| r.name == current.as_ref())
+            && let Some(default) = self.incus.remotes.iter().find(|r| r.default)
+        {
+            current = default.name.clone().into();
+            reload = true;
         }
         if reload
             || (self.incus.remote.is_err()
@@ -79,8 +80,13 @@ impl Workspace {
             let target = self.configured_remote(&current);
             self.activate_remote(current, target, w, cx);
         }
-        if old != self.incus.remotes || reload {
-            self.show_inventory(self.inventory.all, cx);
+        let same_inventory = old.len() == self.incus.remotes.len()
+            && old
+                .iter()
+                .zip(&self.incus.remotes)
+                .all(|(a, b)| a.same_target(b));
+        if !same_inventory || reload {
+            self.reload_inventory(cx);
         }
     }
 
@@ -99,20 +105,31 @@ impl Workspace {
         }
         if self.incus.remote_epoch == epoch || self.incus.current_remote == remote {
             self.refresh(w, cx);
-        } else if self.inventory.all {
+        } else {
             self.refresh_others(cx);
         }
         cx.notify();
     }
 
-    pub(crate) fn show_inventory(&mut self, all: bool, cx: &mut Context<Self>) {
-        if !all {
-            self.inventory.invalidate();
-        }
-        self.inventory.all = all;
+    pub(crate) fn reload_inventory(&mut self, cx: &mut Context<Self>) {
         self.inventory.others.clear();
-        self.regroup();
+        self.rebuild_sidebar();
         self.refresh_others(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_connections(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.rank_sidebar();
+        // A resolution error is cached separately from list failures.
+        // Retry against the recorded address instead of replaying the error.
+        if self.incus.remote.is_err() {
+            let name = self.incus.current_remote.clone();
+            self.incus.remote = self.configured_remote(&name);
+            if self.incus.remote.is_ok() {
+                self.start_event_listener(w, cx);
+            }
+        }
+        self.refresh_inventory(w, cx);
         cx.notify();
     }
 
@@ -122,9 +139,6 @@ impl Workspace {
     }
 
     fn refresh_others(&mut self, cx: &mut Context<Self>) {
-        if !self.inventory.all {
-            return;
-        }
         self.inventory.invalidate();
         let generation = self.inventory.generation;
         let entries: Vec<_> = self
@@ -134,6 +148,9 @@ impl Workspace {
             .filter(|r| r.name != self.incus.current_remote.as_ref())
             .cloned()
             .collect();
+        if entries.is_empty() {
+            return;
+        }
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let task = session::runtime().spawn(async move {
             let mut requests = stream::iter(entries)
@@ -172,65 +189,40 @@ impl Workspace {
     }
 
     fn accept_inventory(&mut self, generation: u64, name: SharedString, result: Snapshot) -> bool {
-        if !self.inventory.all
-            || generation != self.inventory.generation
+        if generation != self.inventory.generation
             || name == self.incus.current_remote
             || !self.incus.remotes.iter().any(|r| r.name == name.as_ref())
         {
             return false;
         }
         self.inventory.others.insert(name, result);
-        self.regroup();
+        self.rebuild_sidebar();
         true
     }
 
     fn servers(&self) -> Vec<(&SharedString, &[Vm])> {
         let mut servers = vec![(&self.incus.current_remote, self.incus.vms.as_slice())];
-        if self.inventory.all {
-            servers.extend(self.inventory.others.iter().filter_map(|(name, result)| {
-                result.as_ref().ok().map(|(_, vms)| (name, vms.as_slice()))
-            }));
-            servers.sort_by_key(|(name, _)| *name);
-        }
+        servers.extend(self.inventory.others.iter().filter_map(|(name, result)| {
+            result.as_ref().ok().map(|(_, vms)| (name, vms.as_slice()))
+        }));
+        servers.sort_by_key(|(name, _)| *name);
         servers
     }
 
     pub(crate) fn matching_vms<'a>(
         &'a self,
-        needle: &'a str,
+        query: &'a crate::navigation::Query,
     ) -> impl Iterator<Item = (&'a SharedString, &'a Vm)> {
         self.servers().into_iter().flat_map(move |(name, vms)| {
-            let all = needle.is_empty()
-                || "incus".contains(needle)
-                || name.to_lowercase().contains(needle);
+            let all = query.matches("incus") || query.matches(name);
             vms.iter()
                 .filter(move |vm| {
-                    all || vm.id.name.to_lowercase().contains(needle)
-                        || vm.id.project.to_lowercase().contains(needle)
+                    all || query.matches(&vm.id.name)
+                        || query.matches(&vm.id.project)
+                        || query.matches(&vm.location)
                 })
                 .map(move |vm| (name, vm))
         })
-    }
-
-    pub(super) fn regroup(&mut self) {
-        let needle = self.filter.to_lowercase();
-        let mut groups: Vec<Group> = vec![];
-        for (remote, vm) in self.matching_vms(&needle) {
-            match groups.last_mut() {
-                Some(g) if &g.remote == remote && g.project == vm.id.project => {
-                    g.vms.push(vm.clone())
-                }
-                _ => groups.push(Group {
-                    remote: remote.clone(),
-                    project: vm.id.project.clone(),
-                    vms: vec![vm.clone()],
-                }),
-            }
-        }
-        self.incus.grouped = groups;
-        if self.overlay.palette().is_some_and(|p| p.selected.is_none()) {
-            self.select_first_match();
-        }
     }
 
     // Reuse the exact connection configuration that supplied this VM. Promote
@@ -245,13 +237,12 @@ impl Workspace {
         if name == &self.incus.current_remote {
             return self.incus.vms.iter().any(|v| &v.id == id);
         }
-        if !self.inventory.all
-            || !self
-                .inventory
-                .others
-                .get(name)
-                .and_then(|s| s.as_ref().ok())
-                .is_some_and(|(_, vms)| vms.iter().any(|v| &v.id == id))
+        if !self
+            .inventory
+            .others
+            .get(name)
+            .and_then(|s| s.as_ref().ok())
+            .is_some_and(|(_, vms)| vms.iter().any(|v| &v.id == id))
         {
             return false;
         }
@@ -303,7 +294,6 @@ fn stale_results_cannot_replace_the_selected_server(cx: &mut gpui::TestAppContex
     cx.update(|w, app| {
         view.update(app, |s, cx| {
             let name: SharedString = "inm-test-unconfigured".into();
-            s.inventory.all = true;
             s.incus.remotes.push(incus_remote::Entry {
                 name: name.to_string(),
                 address: "unix:///not-present".into(),
@@ -324,7 +314,6 @@ fn stale_results_cannot_replace_the_selected_server(cx: &mut gpui::TestAppContex
             ));
             assert!(s.incus.vms[0].running());
             assert!(!s.accept_inventory(s.inventory.generation, name, Err("late".into())));
-            s.show_inventory(false, cx);
         })
     });
 }
