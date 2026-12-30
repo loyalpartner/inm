@@ -16,7 +16,7 @@ pkgver=@VERSION@
 # rendered — it only ever moves when the same pkgver is repackaged, and that
 # is not something release.yml can do.
 pkgrel=1
-pkgdesc="Remote desktop client for Windows RDP and Incus virtual machines with SPICE"
+pkgdesc="Remote desktop client for VNC, Windows RDP and Incus virtual machines with SPICE"
 arch=('x86_64')
 url="https://github.com/loyalpartner/inm"
 license=('MIT')
