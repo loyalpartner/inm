@@ -16,12 +16,17 @@ pkgver=@VERSION@
 # rendered — it only ever moves when the same pkgver is repackaged, and that
 # is not something release.yml can do.
 pkgrel=1
-pkgdesc="Native manager for Incus virtual machines with the SPICE console embedded in the app"
+pkgdesc="Remote desktop client for Windows RDP and Incus virtual machines with SPICE"
 arch=('x86_64')
 url="https://github.com/loyalpartner/inm"
 license=('MIT')
 depends=('alsa-lib' 'spice-gtk' 'vulkan-icd-loader' 'libxkbcommon-x11')
 makedepends=('cmake' 'cargo' 'pkgconf')
+optdepends=(
+    'incus: manage Incus remote registrations'
+    'wl-clipboard: copy screenshots and transfer RDP files on Wayland'
+    'xclip: copy screenshots and transfer RDP files on X11'
+)
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('@SHA256@')
 
@@ -40,7 +45,7 @@ build() {
     export CFLAGS="${CFLAGS//-flto=auto/}"
     export CXXFLAGS="${CXXFLAGS//-flto=auto/}"
     export LDFLAGS="${LDFLAGS//-flto=auto/}"
-    cargo build --release --locked
+    cargo build --release --locked --target-dir target
 }
 
 package() {

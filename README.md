@@ -261,8 +261,8 @@ from the sidebar or reuse an existing configuration.
 
 **Linux**:
 
-- Install Incus, spice-gtk, CMake and ALSA development files (Arch: `pacman -S incus spice-gtk cmake alsa-lib`, Debian/Ubuntu: `libasound2-dev` for ALSA).
-- Arch: [`inm`](https://aur.archlinux.org/packages/inm) on the AUR
+- On Arch Linux (x86_64), run `yay -S inm` to build and install [`inm` from the AUR](https://aur.archlinux.org/packages/inm). Launch it with `inm`. For screenshot and RDP file clipboard support, install `wl-clipboard` on Wayland or `xclip` on X11.
+- For a manual build, install spice-gtk, CMake and ALSA development files (Arch: `pacman -S spice-gtk cmake alsa-lib`, Debian/Ubuntu: `libasound2-dev` for ALSA).
 
 ## Build
 
