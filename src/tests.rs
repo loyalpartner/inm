@@ -1700,30 +1700,6 @@ fn rdp_shortcuts_wheel_drag_and_wake_are_session_scoped(cx: &mut TestAppContext)
     assert!(input.try_recv().is_err());
 }
 
-#[test]
-fn dual_monitor_coordinates_exclude_bars_and_other_half() {
-    use ui::MonitorView::*;
-    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(1000.), px(540.)));
-    let frame = (3840, 1080);
-    let pos = |x, y| point(px(x), px(y));
-    assert_eq!(Primary.position(bounds, frame, pos(30., 20.)), Some((0, 0)));
-    assert_eq!(
-        Secondary.position(bounds, frame, pos(30., 20.)),
-        Some((1920, 0))
-    );
-    assert_eq!(
-        Secondary.position(bounds, frame, pos(989.5, 559.5)),
-        Some((3839, 1079))
-    );
-    assert_eq!(Secondary.position(bounds, frame, pos(990., 230.)), None);
-    assert_eq!(Primary.position(bounds, frame, pos(29., 200.)), None);
-    assert_eq!(Both.position(bounds, frame, pos(510., 25.)), None);
-    assert_eq!(
-        Detached(uuid::Uuid::nil()).position(bounds, frame, pos(510., 290.)),
-        Some((960, 540))
-    );
-}
-
 fn attach_dual_console(s: &mut Workspace, handle: session::ConsoleHandle) {
     let mut profile = rdp::Profile::new(None, "pc", "alice", "", "").unwrap();
     profile.dual_monitor = true;
@@ -1993,7 +1969,7 @@ fn settings_capture_stays_local_and_saved_actions_follow_the_new_keys(cx: &mut T
 }
 
 #[gpui::test]
-fn vm_menu_offers_rdp_without_starting_a_console(cx: &mut TestAppContext) {
+fn vm_menu_offers_rdp_and_vnc_without_starting_a_console(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(manager);
     cx.update(|_, app| {
         view.update(app, |s, cx| {
@@ -2007,17 +1983,19 @@ fn vm_menu_offers_rdp_without_starting_a_console(cx: &mut TestAppContext) {
         .debug_bounds("vm-incus-4:mock-4:testdemo")
         .unwrap()
         .center();
-    cx.simulate_mouse_down(pos, MouseButton::Right, Default::default());
-    cx.run_until_parked();
-    let menu = cx.debug_bounds("menu-rdp").unwrap().center();
-    cx.simulate_click(menu, Default::default());
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("rdp-connect").is_some());
-    cx.update(|_, app| {
-        let s = view.read(app);
-        assert!(s.tabs.is_empty() && s.connecting.is_empty());
-    });
-    cx.simulate_keystrokes("escape");
+    for (item, connect) in [("menu-rdp", "rdp-connect"), ("menu-vnc", "vnc-connect")] {
+        cx.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+        cx.run_until_parked();
+        let menu = cx.debug_bounds(item).unwrap().center();
+        cx.simulate_click(menu, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(connect).is_some());
+        cx.update(|_, app| {
+            let s = view.read(app);
+            assert!(s.tabs.is_empty() && s.connecting.is_empty());
+        });
+        cx.simulate_keystrokes("escape");
+    }
 }
 
 #[gpui::test]
@@ -2150,5 +2128,198 @@ fn switching_tabs_does_not_emit_duplicate_audio_events(cx: &mut TestAppContext) 
             assert_eq!(s.history.recent().count(), 3);
             assert_eq!(s.history.recent().next().unwrap().serial, 1);
         })
+    });
+}
+
+#[gpui::test]
+fn vnc_profiles_are_searchable_without_incus_and_never_save_the_password(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vnc.json");
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.vnc = vnc::VncProvider::open(Some(path.clone()));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let add = cx.debug_bounds("vnc-add").unwrap().center();
+    cx.simulate_click(add, Default::default());
+    assert!(cx.debug_bounds("vnc-connect").is_some());
+    assert!(cx.debug_bounds("rdp-remember").is_none());
+    cx.simulate_keystrokes("p c tab s e c r e t escape");
+    assert!(!path.exists());
+    cx.simulate_click(add, Default::default());
+    cx.simulate_keystrokes("p c tab s e c r e t tab l a b tab d e v");
+    let save = cx.debug_bounds("vnc-save").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("secret") && !text.contains("password") && !text.contains("username"));
+    let provider = vnc::VncProvider::open(Some(path.clone()));
+    assert_eq!(provider.items[0].address, "pc:5900");
+    assert_eq!(provider.items[0].group, "dev");
+    cx.simulate_keystrokes("cmd-p v n c");
+    assert!(cx.debug_bounds("choice-lab").is_some());
+    cx.simulate_keystrokes("enter");
+    let remove = cx.debug_bounds("vnc-remove").unwrap().center();
+    cx.simulate_click(remove, Default::default());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let confirm = cx.debug_bounds("vnc-remove").unwrap().center();
+    cx.simulate_click(confirm, Default::default());
+    assert!(vnc::VncProvider::open(Some(path)).items.is_empty());
+}
+
+#[gpui::test]
+fn vnc_workspace_restores_only_saved_profiles_and_retries_in_place(cx: &mut TestAppContext) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vnc.json");
+    let rdp_path = dir.path().join("rdp.json");
+    let profile = vnc::Profile::new(None, &address, "desk", "lab").unwrap();
+    let temp = vnc::Profile::new(None, "::1", "temp", "").unwrap();
+    assert_eq!(temp.address, "[::1]:5900");
+    let (view, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            s.rdp = rdp::RdpProvider::open(Some(rdp_path.clone()));
+            s.vnc = vnc::VncProvider::open(Some(path.clone()));
+            s.vnc.update(profile.clone(), false).unwrap();
+            s.restore_workspace(true);
+            s.attach_console(
+                1,
+                Resource::Vnc(Arc::new(profile)),
+                session::ConsoleHandle::channel().0,
+            );
+            s.attach_console(
+                2,
+                Resource::Vnc(Arc::new(temp)),
+                session::ConsoleHandle::channel().0,
+            );
+            s.save_workspace();
+        })
+    });
+    let data = std::fs::read_to_string(dir.path().join("workspace.json")).unwrap();
+    assert!(!data.contains(&address) && !data.contains("temp"));
+    let (other, cx) = cx.add_window_view(manager);
+    cx.update(|_, app| {
+        other.update(app, |s, cx| {
+            s.rdp = rdp::RdpProvider::open(Some(rdp_path));
+            s.vnc = vnc::VncProvider::open(Some(path));
+            s.restore_workspace(true);
+            assert_eq!(s.tabs.len(), 1);
+            assert!(s.tabs[0].restored);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let retry = cx.debug_bounds("vnc-retry").unwrap().center();
+    cx.simulate_click(retry, Default::default());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("vnc-retry").is_some());
+    cx.simulate_click(retry, Default::default());
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, app| {
+        other.update(app, |s, _| {
+            assert_eq!(s.tabs.len(), 1);
+            assert!(!s.tabs[0].restored);
+            assert_eq!(s.tabs[0].serial, 2);
+            assert!(!s.end_session(1));
+            assert!(s.end_session(2));
+            assert!(s.active_tab().unwrap().disconnected.is_some());
+        })
+    });
+}
+
+#[gpui::test]
+fn vnc_stacked_displays_share_pointer_geometry_and_follow_layout_changes(cx: &mut TestAppContext) {
+    use session::{ConsoleFrame, Screen};
+    use ui::MonitorView;
+    let (view, cx) = cx.add_window_view(manager);
+    let (handle, mut input) = session::ConsoleHandle::channel();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let p = vnc::Profile::new(None, "example", "mac", "").unwrap();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.attach_console(1, Resource::Vnc(Arc::new(p)), handle);
+            s.watch_frames(1, rx, cx);
+        })
+    });
+    let send = |screens| {
+        let frame = image::Frame::new(image::RgbaImage::new(855, 1196));
+        tx.unbounded_send(ConsoleFrame {
+            image: Arc::new(RenderImage::new(smallvec::smallvec![frame])),
+            screens,
+        })
+        .unwrap();
+    };
+    let pair = Some([Screen::new(0, 640, 855, 556), Screen::new(34, 0, 360, 640)]);
+    send(pair);
+    cx.run_until_parked();
+    let area = cx.debug_bounds("screen-1").unwrap();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.tabs[0].monitor, MonitorView::Primary);
+        assert!(s.send_mouse_motion(area.center()));
+    });
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseMotion {
+            x: 427,
+            y: 917..=918
+        })
+    ));
+    let secondary = cx.debug_bounds("monitor-2").unwrap().center();
+    cx.simulate_click(secondary, Default::default());
+    send(pair);
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.tabs[0].monitor, MonitorView::Secondary);
+        assert!(!s.send_mouse_motion(area.origin));
+        assert!(s.send_mouse_motion(area.center()));
+    });
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseMotion {
+            x: 213..=214,
+            y: 319..=320
+        })
+    ));
+    let detach = cx.debug_bounds("monitor-3").unwrap().center();
+    cx.simulate_click(detach, Default::default());
+    cx.run_until_parked();
+    let companion = cx.update(|w, app| {
+        app.windows()
+            .into_iter()
+            .find(|id| *id != w.window_handle())
+            .unwrap()
+    });
+    let mut second = gpui::VisualTestContext::from_window(companion, &cx.cx);
+    let center =
+        second.update(|w, _| Bounds::new(point(px(0.), px(0.)), w.viewport_size()).center());
+    second.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseMotion {
+            x: 213..=214,
+            y: 319..=320
+        })
+    ));
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: true, .. })
+    ));
+    send(None);
+    cx.run_until_parked();
+    assert!(matches!(
+        input.try_recv(),
+        Ok(InputEvent::MouseButton { pressed: false, .. })
+    ));
+    cx.update(|_, app| {
+        assert_eq!(app.windows().len(), 1);
+        let s = view.read(app);
+        assert_eq!(s.tabs[0].monitor, MonitorView::Both);
+        assert!(!s.tabs[0].dual_ready());
     });
 }

@@ -161,7 +161,7 @@ impl Bindings {
         let dir = path.parent().ok_or("配置目录不可用")?;
         let io = |e: std::io::Error| format!("写入快捷键失败 · {e}");
         fs::create_dir_all(dir).map_err(io)?;
-        let _lock = crate::rdp::ProfileLock::acquire(dir)?;
+        let _lock = crate::profiles::ProfileLock::acquire(dir)?;
         if &Self::load(path)? != previous {
             return Err("其他窗口已更改快捷键，请重启后再编辑".into());
         }

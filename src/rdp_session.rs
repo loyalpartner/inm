@@ -15,7 +15,8 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent as Event, SynchronizeFlag
 use quality::Meter;
 
 use crate::{
-    rdp::{Profile, Target},
+    profiles::Target,
+    rdp::Profile,
     session::{self, ConsoleHandle, InputEvent},
 };
 use futures::channel::mpsc;
@@ -143,7 +144,7 @@ pub fn connect(
     mut password: Zeroizing<String>,
     initial: Desktop,
 ) -> Result<Connection, String> {
-    let target = Target::parse(&profile.address)?;
+    let target = Target::parse(&profile.address, 3389)?;
     let initial = if profile.dual_monitor {
         DUAL_DESKTOP
     } else {

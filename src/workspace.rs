@@ -1,5 +1,5 @@
 //! Layout only. Restoring a tab must never open a transport or read a credential.
-use crate::{Overlay, Resource, VmId, Workspace, rdp, session};
+use crate::{Overlay, Resource, VmId, Workspace, profiles, session};
 use gpui::{Context, Window};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ use std::{
 #[derive(Serialize, Deserialize)]
 enum SavedTab {
     Rdp(uuid::Uuid),
+    Vnc(uuid::Uuid),
     Incus {
         remote: String,
         endpoint: [u8; 32],
@@ -115,6 +116,13 @@ impl Workspace {
             .iter()
             .filter_map(|t| {
                 let saved = match &t.id {
+                    Resource::Vnc(p) => {
+                        self.vnc
+                            .items
+                            .iter()
+                            .find(|item| item.id == p.id && item.address == p.address)?;
+                        SavedTab::Vnc(p.id)
+                    }
                     Resource::Rdp(p) => {
                         self.rdp.items.iter().find(|item| item.same_target(p))?;
                         SavedTab::Rdp(p.id)
@@ -165,6 +173,12 @@ impl Workspace {
         self.sidebar_visible = layout.sidebar_visible;
         for (index, saved) in layout.tabs.into_iter().enumerate() {
             let id = match saved {
+                SavedTab::Vnc(uuid) => {
+                    let Some(p) = self.vnc.items.iter().find(|p| p.id == uuid) else {
+                        continue;
+                    };
+                    Resource::Vnc(Arc::new(p.clone()))
+                }
                 SavedTab::Rdp(uuid) => {
                     let Some(p) = self.rdp.items.iter().find(|p| p.id == uuid) else {
                         continue;
@@ -215,6 +229,7 @@ impl Workspace {
         let Some(path) = self
             .rdp
             .profiles_path()
+            .or_else(|| self.vnc.profiles_path())
             .map(|p| p.with_file_name("workspace.json"))
         else {
             return;
@@ -227,16 +242,16 @@ impl Workspace {
             let Ok(layout) = serde_json::from_slice::<Layout>(bytes) else {
                 return self.report_error("工作区文件无效，已保留原文件");
             };
-            // Restore usable RDP tabs, but never commit a partial layout
-            // when we could not verify the saved Incus endpoints.
-            let incomplete = !remotes_loaded
-                && layout
-                    .tabs
-                    .iter()
-                    .any(|tab| matches!(tab, SavedTab::Incus { .. }));
+            // Restore what we can, without replacing the layout if any of
+            // its providers failed to load.
+            let incomplete = layout.tabs.iter().any(|tab| match tab {
+                SavedTab::Incus { .. } => !remotes_loaded,
+                SavedTab::Vnc(_) => self.vnc.profiles_path().is_none(),
+                SavedTab::Rdp(_) => self.rdp.profiles_path().is_none(),
+            });
             self.apply_layout(layout);
             if incomplete {
-                return self.report_error("无法读取 Incus 远端列表，本次不保存工作区布局");
+                return self.report_error("部分连接配置无法读取，本次不保存工作区布局");
             }
         }
         self.layout = Some(LayoutFile { path, original });
@@ -294,7 +309,7 @@ impl LayoutFile {
         }
         let dir = self.path.parent().ok_or("缺少配置目录")?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let _lock = rdp::ProfileLock::acquire(dir)?;
+        let _lock = profiles::ProfileLock::acquire(dir)?;
         if read(&self.path)? != self.original {
             return Err("其他窗口已更改工作区".into());
         }

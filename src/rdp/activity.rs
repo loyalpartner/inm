@@ -1,6 +1,7 @@
 //! Per-user navigation history. Keep the profile file readable by older clients.
 //! Only stable profile IDs are persisted here, never a connection snapshot.
-use super::{Profile, ProfileLock, read};
+use super::{Profile, read};
+use crate::profiles::ProfileLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},

@@ -9,16 +9,19 @@
 mod chrome;
 mod clipboard;
 mod console;
+mod direct;
 mod fullscreen;
 mod monitors;
 mod overlays;
 mod rdp;
 mod tools;
+mod vnc;
 pub(crate) use tools::Tools;
 mod remotes;
+pub(crate) use direct::DirectDialog;
 pub(crate) use fullscreen::{Fullscreen, FullscreenMenu};
 pub(crate) use monitors::MonitorView;
-pub(crate) use rdp::{RdpDialog, RdpSection};
+pub(crate) use rdp::RdpSection;
 pub(crate) use remotes::RemoteManager;
 
 use gpui::{IntoElement, SharedString, Styled, div, px};

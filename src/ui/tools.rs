@@ -192,15 +192,14 @@ impl Workspace {
         let tab = self.active_tab();
         let mut body = div().flex().flex_col().min_h_0().gap_3();
         if let Some(t) = tab {
-            let protocol = match t.id {
-                Resource::Rdp(_) => "RDP",
-                _ => "SPICE",
-            };
+            let protocol = t.id.protocol();
             let status = t.handle.audio.status();
             let size = t
                 .frame_size()
                 .map_or_else(|| "—".into(), |(w, h)| format!("{w} × {h}"));
+            let vnc = matches!(t.id, Resource::Vnc(_));
             let hint = match status {
+                _ if vnc => None,
                 AudioStatus::Idle if protocol == "SPICE" => {
                     Some("若来宾正在播放，请检查虚拟声卡驱动及默认输出设备。")
                 }
@@ -277,9 +276,13 @@ impl Workspace {
                                 "{}  ·  {}  ·  {}",
                                 elapsed(t.started.elapsed()),
                                 size,
-                                status.label()
+                                if vnc {
+                                    "无音频通道"
+                                } else {
+                                    status.label()
+                                }
                             )))
-                            .when(!status.unavailable(), |row| {
+                            .when(!vnc && !status.unavailable(), |row| {
                                 row.child(self.audio_button(t, cx))
                             }),
                     )

@@ -319,7 +319,10 @@ fn guest_addresses(state: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-pub async fn rdp_addresses(remote: &Remote, id: &VmId) -> Result<Vec<(String, String)>, String> {
+pub async fn desktop_addresses(
+    remote: &Remote,
+    id: &VmId,
+) -> Result<Vec<(String, String)>, String> {
     let path = format!(
         "/1.0/instances/{}/state?project={}",
         encode(&id.name),

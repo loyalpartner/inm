@@ -75,6 +75,7 @@ impl Workspace {
 
         let id_console = id.clone();
         let id_rdp = id.clone();
+        let id_vnc = id.clone();
         let id_details = id.clone();
         let id_rename = id.clone();
         let id_start = id.clone();
@@ -84,8 +85,8 @@ impl Workspace {
         // Keep the menu on screen: anchored at the pointer it would otherwise
         // hang off the bottom for rows near the end of a long sidebar, leaving
         // its last items clipped and unclickable.
-        const MENU_SIZE: (f32, f32) = (186.0, 178.0);
-        // Rows are text_sm + px_3/py_1; five of them plus one divider add up
+        const MENU_SIZE: (f32, f32) = (186.0, 210.0);
+        // Rows are text_sm + px_3/py_1; six of them plus one divider add up
         // to MENU_SIZE.1 above, so this is that same per-row figure.
         const ROW_HEIGHT: f32 = 32.0;
         const SUBMENU_SIZE: (f32, f32) = (110.0, 108.0);
@@ -94,10 +95,10 @@ impl Workspace {
         let left = f32::from(position.x).min((f32::from(viewport.width) - MENU_SIZE.0).max(0.0));
         let top = f32::from(position.y).min((f32::from(viewport.height) - MENU_SIZE.1).max(0.0));
 
-        // "电源" is the third row, below the two console actions, so its flyout
+        // "电源" is the fourth row, below the three console actions, so its flyout
         // hangs off that row rather than the menu's top edge. It opens to
         // whichever side still fits, mirroring the edge-avoidance above.
-        let power_row_top = top + 2. * ROW_HEIGHT;
+        let power_row_top = top + 3. * ROW_HEIGHT;
         let submenu_left = if left + MENU_SIZE.0 + SUBMENU_SIZE.0 <= f32::from(viewport.width) {
             left + MENU_SIZE.0
         } else {
@@ -177,7 +178,26 @@ impl Workspace {
                                     running && !busy,
                                     true,
                                     Box::new(move |state, window, cx| {
-                                        state.open_vm_rdp(id_rdp.clone(), window, cx);
+                                        state.open_vm_desktop(
+                                            id_rdp.clone(),
+                                            super::direct::Protocol::Rdp,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(item(
+                                    "通过 VNC 连接…".into(),
+                                    "vnc",
+                                    running && !busy,
+                                    true,
+                                    Box::new(move |state, window, cx| {
+                                        state.open_vm_desktop(
+                                            id_vnc.clone(),
+                                            super::direct::Protocol::Vnc,
+                                            window,
+                                            cx,
+                                        );
                                     }),
                                 ))
                                 .child(

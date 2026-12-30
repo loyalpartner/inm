@@ -1,7 +1,9 @@
-//! One Windows desktop, one input stream. Both views share the decoded image.
+//! One desktop, one input stream. Both views share the decoded image.
 use crate::{
-    ConsoleTab, Overlay, Resource, Workspace, guest_position, rdp_session::DUAL_DESKTOP,
-    session::InputEvent, theme,
+    ConsoleTab, Overlay, Resource, Workspace, guest_position,
+    rdp_session::DUAL_DESKTOP,
+    session::{InputEvent, Screen},
+    theme,
 };
 use gpui::{
     AppContext, Bounds, ContentMask, Context, FocusHandle, InteractiveElement, IntoElement,
@@ -33,13 +35,42 @@ impl ConsoleTab {
         (u32::from(size.width), u32::from(size.height)) == (w.into(), h.into())
     }
 
-    pub(crate) fn dual_ready(&self) -> bool {
-        self.dual_confirmed
+    fn screens(&self) -> Option<[Screen; 2]> {
+        if let Resource::Vnc(_) = self.id {
+            return self.vnc_screens;
+        }
+        (self.dual_confirmed
             && self.rdp.is_some()
             && self.challenge.is_none()
             && self.dual_requested()
-            && self.frame.as_deref().is_some_and(Self::fits_dual_frame)
+            && self.frame.as_deref().is_some_and(Self::fits_dual_frame))
+        .then(rdp_screens)
     }
+
+    pub(crate) fn dual_ready(&self) -> bool {
+        self.screens().is_some()
+    }
+
+    pub(crate) fn default_monitor(&self) -> MonitorView {
+        if self.vnc_screens.is_some() {
+            MonitorView::Primary
+        } else {
+            MonitorView::Both
+        }
+    }
+
+    pub(crate) fn screen(&self) -> Option<Screen> {
+        Some(self.monitor.region(self.frame_size()?, self.screens()))
+    }
+}
+
+fn rdp_screens() -> [Screen; 2] {
+    let (w, h) = DUAL_DESKTOP;
+    let (width, height) = (u32::from(w / 2), u32::from(h));
+    [
+        Screen::new(0, 0, width, height),
+        Screen::new(width, 0, width, height),
+    ]
 }
 
 impl MonitorView {
@@ -47,28 +78,25 @@ impl MonitorView {
         matches!(self, Self::Detached(_))
     }
 
-    pub(crate) fn position(
-        self,
-        bounds: Bounds<Pixels>,
-        (w, h): (u32, u32),
-        p: Point<Pixels>,
-    ) -> Option<(i32, i32)> {
-        if self == Self::Both {
-            return guest_position(bounds, (w, h), p);
+    fn region(self, (w, h): (u32, u32), screens: Option<[Screen; 2]>) -> Screen {
+        match (self, screens) {
+            (Self::Primary | Self::Detached(_), Some([primary, _])) => primary,
+            (Self::Secondary, Some([_, secondary])) => secondary,
+            _ => Screen::new(0, 0, w, h),
         }
-        let (x, y) = guest_position(bounds, (w / 2, h), p)?;
-        Some((
-            if self == Self::Secondary {
-                x + (w / 2) as i32
-            } else {
-                x
-            },
-            y,
-        ))
+    }
+}
+
+impl Screen {
+    pub(crate) fn position(self, bounds: Bounds<Pixels>, p: Point<Pixels>) -> Option<(i32, i32)> {
+        let (x, y) = guest_position(bounds, (self.width, self.height), p)?;
+        Some((x + self.x as i32, y + self.y as i32))
     }
 
     pub(super) fn image(self, frame: Arc<RenderImage>) -> gpui::AnyElement {
-        if self == Self::Both {
+        let dimensions = frame.size(0);
+        let (fw, fh) = (u32::from(dimensions.width), u32::from(dimensions.height));
+        if (self.width, self.height) == (fw, fh) {
             return img(frame)
                 .size_full()
                 .object_fit(gpui::ObjectFit::Contain)
@@ -79,9 +107,7 @@ impl MonitorView {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                let (w, h) = DUAL_DESKTOP;
-                let width = f32::from(w / 2);
-                let height = f32::from(h);
+                let (width, height) = (self.width as f32, self.height as f32);
                 let scale = (f32::from(bounds.size.width) / width)
                     .min(f32::from(bounds.size.height) / height);
                 if scale <= 0. {
@@ -93,8 +119,11 @@ impl MonitorView {
                 let mask = ContentMask {
                     bounds: Bounds::new(origin, size(w, h)),
                 };
-                let offset = if self == Self::Secondary { w } else { px(0.) };
-                let full = Bounds::new(origin - point(offset, px(0.)), size(w * 2., h));
+                let offset = point(px(self.x as f32 * scale), px(self.y as f32 * scale));
+                let full = Bounds::new(
+                    origin - offset,
+                    size(px(fw as f32 * scale), px(fh as f32 * scale)),
+                );
                 window.with_content_mask(Some(mask), |window| {
                     let _ = window.paint_image(full, Default::default(), frame, 0, false);
                 });
@@ -168,7 +197,7 @@ impl Workspace {
                             if let Some(view) = view {
                                 s.change_monitor(view, cx);
                             } else if tab.monitor.detached() {
-                                s.change_monitor(MonitorView::Both, cx);
+                                s.restore_monitor(cx);
                             } else {
                                 s.open_secondary(w, cx);
                             }
@@ -177,7 +206,7 @@ impl Workspace {
             )
     }
 
-    pub(super) fn change_monitor(&mut self, view: MonitorView, cx: &mut Context<Self>) {
+    fn change_monitor(&mut self, view: MonitorView, cx: &mut Context<Self>) {
         self.release_input();
         self.console_layout.set(None);
         if let Some(tab) = self.active_tab_mut() {
@@ -186,22 +215,38 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn restore_monitor(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            self.change_monitor(tab.default_monitor(), cx);
+        }
+    }
+
     fn open_secondary(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else { return };
+        let Some([_, secondary]) = tab.screens() else {
+            return;
+        };
+        let title = if tab.vnc_screens.is_some() {
+            "inm · VNC 副屏"
+        } else {
+            "inm · Windows 副屏"
+        };
+        let aspect = secondary.width as f32 / secondary.height as f32;
         let token = MonitorView::Detached(Uuid::new_v4());
         self.change_monitor(token, cx);
         let current = window.display(cx).map(|d| d.id());
         let other = cx.displays().into_iter().find(|d| Some(d.id()) != current);
         let display_id = other.as_ref().map(|d| d.id()).or(current);
-        let width = other.map_or(960., |d| {
+        let width = other.map_or(960_f32.min(720. * aspect), |d| {
             let area = d.bounds().size;
-            f32::from(area.width).min(f32::from(area.height) * 16. / 9.) * 0.9
+            f32::from(area.width).min(f32::from(area.height) * aspect) * 0.9
         });
-        let bounds = Bounds::centered(display_id, size(px(width), px(width * 9. / 16.)), cx);
+        let bounds = Bounds::centered(display_id, size(px(width), px(width / aspect)), cx);
         let options = WindowOptions {
             display_id,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("inm · Windows 副屏".into()),
+                title: Some(title.into()),
                 ..Default::default()
             }),
             focus: false,
@@ -239,7 +284,7 @@ impl Workspace {
                     cx.on_release(|this: &mut Secondary, cx| {
                         let _ = this.parent.update(cx, |s, cx| {
                             if s.active_tab().is_some_and(|t| t.monitor == this.token) {
-                                s.change_monitor(MonitorView::Both, cx);
+                                s.restore_monitor(cx);
                             }
                         });
                     })
@@ -258,6 +303,7 @@ impl Workspace {
                     .detach();
                     w.focus(&focus);
                     Secondary {
+                        region: secondary,
                         token,
                         parent,
                         focus,
@@ -269,7 +315,7 @@ impl Workspace {
             if result.is_err() {
                 owner.update(cx, |s, cx| {
                     if s.active_tab().is_some_and(|t| t.monitor == token) {
-                        s.change_monitor(MonitorView::Both, cx);
+                        s.restore_monitor(cx);
                         s.report_error("无法打开副屏窗口");
                     }
                 });
@@ -279,6 +325,7 @@ impl Workspace {
 }
 
 struct Secondary {
+    region: Screen,
     token: MonitorView,
     parent: WeakEntity<Workspace>,
     focus: FocusHandle,
@@ -308,8 +355,7 @@ impl Secondary {
         let Some(tab) = s.active_tab() else {
             return false;
         };
-        let (w, h) = DUAL_DESKTOP;
-        let Some((x, y)) = MonitorView::Secondary.position(bounds, (w.into(), h.into()), p) else {
+        let Some((x, y)) = self.region.position(bounds, p) else {
             return false;
         };
         tab.handle.send_input(InputEvent::MouseMotion { x, y });
@@ -356,7 +402,7 @@ impl Render for Secondary {
                     .absolute()
                     .size_full(),
             )
-            .child(MonitorView::Secondary.image(frame))
+            .child(self.region.image(frame))
             .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
                 this.dispatch(cx, |s, cx| s.guest_key_down(e, w, cx, true))
             }))
@@ -415,4 +461,31 @@ impl Render for Secondary {
                     )
             })
     }
+}
+
+#[test]
+fn dual_monitor_coordinates_exclude_bars_and_other_half() {
+    use MonitorView::*;
+    let region = |view: MonitorView| view.region((3840, 1080), Some(rdp_screens()));
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(1000.), px(540.)));
+    let pos = |x, y| point(px(x), px(y));
+    assert_eq!(
+        region(Primary).position(bounds, pos(30., 20.)),
+        Some((0, 0))
+    );
+    assert_eq!(
+        region(Secondary).position(bounds, pos(30., 20.)),
+        Some((1920, 0))
+    );
+    assert_eq!(
+        region(Secondary).position(bounds, pos(989.5, 559.5)),
+        Some((3839, 1079))
+    );
+    assert_eq!(region(Secondary).position(bounds, pos(990., 230.)), None);
+    assert_eq!(region(Primary).position(bounds, pos(29., 200.)), None);
+    assert_eq!(region(Both).position(bounds, pos(510., 25.)), None);
+    assert_eq!(
+        region(Detached(uuid::Uuid::nil())).position(bounds, pos(510., 290.)),
+        Some((960, 540))
+    );
 }

@@ -254,6 +254,7 @@ impl Workspace {
                     ),
             )
             .child(self.render_rdp_sidebar(cx))
+            .child(self.render_vnc_sidebar(cx))
     }
 
     fn render_project(&self, group: &crate::inventory::Group, cx: &mut Context<Self>) -> gpui::Div {
@@ -795,7 +796,9 @@ impl Workspace {
         let tab = self.active_tab();
         let width = window.viewport_size().width;
         let dual = tab.is_some_and(crate::ConsoleTab::dual_ready);
-        let audio_tab = tab.filter(|t| t.frame.is_some() && t.challenge.is_none());
+        let audio_tab = tab.filter(|t| {
+            !matches!(t.id, crate::Resource::Vnc(_)) && t.frame.is_some() && t.challenge.is_none()
+        });
         let available = width
             - px(if dual { 170. } else { 0. })
             - px(if audio_tab.is_some() { 64. } else { 0. });
@@ -828,6 +831,11 @@ impl Workspace {
                     format!("{w}×{h}")
                 };
                 format!("{size}  ·  {layout}  ·  {}", t.id.detail())
+            } else if let Some([primary, secondary]) = t.vnc_screens {
+                format!(
+                    "双屏  ·  主屏 {}×{}  ·  副屏 {}×{}  ·  {layout}",
+                    primary.width, primary.height, secondary.width, secondary.height
+                )
             } else {
                 format!("{}  ·  {w}×{h}  ·  {pointer}  ·  {layout}", t.id.detail())
             }

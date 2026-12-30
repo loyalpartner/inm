@@ -23,10 +23,7 @@ impl History {
         self.0.push_back(Event {
             at: Instant::now(),
             serial,
-            protocol: match id {
-                Resource::Rdp(_) => "RDP",
-                _ => "SPICE",
-            },
+            protocol: id.protocol(),
             text,
         });
     }
@@ -83,7 +80,7 @@ impl ConsoleTab {
         let q = self.quality;
         let fps = if self.frame.is_none() {
             None
-        } else if matches!(self.id, Resource::Incus { .. }) {
+        } else if !matches!(self.id, Resource::Rdp(_)) {
             Some(self.frames.fps() as u32)
         } else {
             q.fps
@@ -104,6 +101,9 @@ impl Workspace {
     pub(crate) fn record_audio_changes(&mut self) -> bool {
         let mut active_changed = false;
         for tab in &mut self.tabs {
+            if matches!(tab.id, Resource::Vnc(_)) {
+                continue;
+            }
             let status = tab.frame.as_ref().map(|_| tab.handle.audio.status());
             if tab.last_audio == status {
                 continue;

@@ -4,6 +4,7 @@ version = "0.4.0"
 edition = "2024"
 
 [dependencies]
+des = { version = "0.9", features = ["zeroize"] }
 futures = "0.3.34"
 glib = "0.22.8"
 gpui = "0.2.2"

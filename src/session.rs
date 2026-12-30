@@ -5,6 +5,41 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
+/// A monitor in framebuffer pixels, including its desktop offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Screen {
+    pub fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Keep geometry with its image when the UI coalesces pending frames.
+pub struct ConsoleFrame {
+    pub image: Arc<gpui::RenderImage>,
+    pub screens: Option<[Screen; 2]>,
+}
+
+impl From<Arc<gpui::RenderImage>> for ConsoleFrame {
+    fn from(image: Arc<gpui::RenderImage>) -> Self {
+        Self {
+            image,
+            screens: None,
+        }
+    }
+}
+
 /// SPICE_MOUSE_MODE_* (spice-protocol enums.h).
 pub(crate) const MOUSE_MODE_SERVER: i32 = 1;
 pub(crate) const MOUSE_MODE_CLIENT: i32 = 2;

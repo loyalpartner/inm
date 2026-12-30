@@ -1,7 +1,7 @@
 # inm
 
 A native macOS and Linux workspace for [Incus](https://linuxcontainers.org/incus/)
-virtual machines and Windows Remote Desktop. SPICE and RDP sessions open
+virtual machines, Windows Remote Desktop and VNC. SPICE, RDP and VNC sessions open
 in tabs inside the app.
 
 ![demo](docs/demo.gif)
@@ -30,7 +30,7 @@ switching back is instant.
   Press `⌘D` again to keep that pane in view.
 - **Workspace restore** — on normal exit, inm remembers the order of saved
   desktops and Incus consoles, the selected tab, split view and sidebar visibility.
-  Click **连接** to sign in again. Temporary RDP sessions are skipped.
+  Click **连接** to sign in again. Temporary RDP and VNC sessions are skipped.
 - **Embedded console** — the guest screen is decoded by spice-gtk and painted
   directly into the window; mouse and keyboard are forwarded to the guest.
 - **Incus audio** — SPICE consoles start muted. Click **开启声音** in the
@@ -45,7 +45,7 @@ switching back is instant.
   grouped by server and project. The current server has live events, while
   the others refresh every minute or on `⌘R`. Selecting one server returns
   to single-server mode. The CLI default stays unchanged.
-- **Quick open** — `⌘P` searches the visible inventory and saved RDP connections.
+- **Quick open** — `⌘P` searches the visible inventory and saved RDP and VNC connections.
 - **RDP from Incus** — right-click a running VM and select **通过 RDP 连接…**.
   inm fills in a single usable address or lets you choose a NIC. If the agent
   reports no usable address, enter a hostname or IP manually. Your computer
@@ -66,8 +66,8 @@ switching back is instant.
   Switch sessions, take screenshots, send Ctrl+Alt+Del, or exit fullscreen
   from the toolbar. `⌘F` opens quick search in fullscreen. Escape closes an
   open menu and otherwise reaches the guest during an active session.
-- **Screenshots** — click **截图复制** or press `⌘⇧S` to put the current SPICE
-  or RDP frame on the local clipboard as a full-resolution PNG. To save a
+- **Screenshots** — click **截图复制** or press `⌘⇧S` to put the current SPICE,
+  RDP or VNC frame on the local clipboard as a full-resolution PNG. To save a
   file, choose **另存为…** or press `⌘⌥⇧S`. Neither action includes window
   controls, other tabs or local dialogs. Linux image copy requires `wl-copy`
   (Wayland) or `xclip` (X11).
@@ -90,6 +90,38 @@ switching back is instant.
   keyboard layout, so console keystrokes reach the guest as literal
   characters instead of a composition candidate window; whatever input source
   you were using is restored when you switch away.
+
+## VNC
+
+Choose **VNC · 远程桌面 → ＋ 连接** in the sidebar. Enter a hostname or IP
+address, optionally followed by a TCP port, for example `host:5901` or
+`[::1]:5901`. The default port is 5900. You can also right-click a running
+Incus VM and choose **通过 VNC 连接…** to prefill its address. The guest
+must run a VNC server reachable from your computer.
+
+- **连接** opens a tab. **保存并连接** also saves the address, optional name,
+  group and profile ID in `vnc.json` beside `rdp.json`. Passwords are never
+  saved. Click **编辑** to change or remove a profile. Existing sessions
+  keep their original target until you reconnect.
+- Enter a classic VNC password of up to 8 bytes, or leave it empty to request
+  unauthenticated access. With a password, inm requires VNC authentication.
+  **The session is unencrypted.** Use a trusted network or an SSH tunnel.
+  See [RFC 6143, section 7.2.2](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.2.2).
+- For [Mac Screen Sharing](https://support.apple.com/guide/mac-help/mh11848/mac),
+  enable **VNC viewers may control screen with password** on the remote Mac.
+  Use the dedicated VNC password. macOS account authentication is unsupported.
+  inm negotiates RFB 3.8 when the Mac advertises 3.889.
+- For two displays, **主屏** opens by default. Choose **副屏** to switch,
+  **分窗** to open the second display in its own window, or **总览** to see
+  the whole desktop. inm uses the server's
+  [ExtendedDesktopSize](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst#extendeddesktopsize-pseudo-encoding)
+  layout when available. On Macs that send a single image, inm can infer
+  unequal displays from a step in the black margins and treats the larger
+  display as primary. Ambiguous layouts stay in overview.
+- The embedded client supports RFB 3.3, 3.7 and 3.8 with Raw, CopyRect and
+  server-initiated desktop resizing. Keyboard, pointer, scrolling, split view,
+  fullscreen and screenshots work in the tab. TLS/VeNCrypt, audio and
+  clipboard synchronization are unsupported.
 
 ## Windows Remote Desktop
 
@@ -189,7 +221,7 @@ Profiles live in `$XDG_CONFIG_HOME/inm/rdp.json` when that variable is an
 absolute path. Otherwise the defaults are `~/Library/Application Support/inm/rdp.json`
 on macOS and `~/.config/inm/rdp.json` on Linux. The adjacent
 `rdp-activity.json` stores only profile IDs for favorites and recent connections.
-`workspace.json` in the same directory stores the layout, saved RDP profile IDs
+`workspace.json` in the same directory stores the layout, saved RDP and VNC profile IDs
 and Incus remote, project and VM names with a digest of the remote address.
 It contains no passwords, screen contents or clipboard data.
 
@@ -251,7 +283,7 @@ Incus daemon REST API  ──►  data + control websockets  ──►  libspice
 
 ## Requirements
 
-The app still links against spice-gtk even when used only for RDP.
+The app still links against spice-gtk even when used only for RDP or VNC.
 Install the Incus CLI to manage remote registrations. You can add a server
 from the sidebar or reuse an existing configuration.
 

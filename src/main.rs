@@ -6,6 +6,7 @@ mod incus;
 mod incus_remote;
 mod input_source;
 mod inventory;
+mod profiles;
 mod provider;
 mod rdp;
 mod rdp_clipboard;
@@ -17,6 +18,8 @@ mod screenshot;
 mod session;
 mod spice_session;
 mod ui;
+mod vnc;
+mod vnc_session;
 mod workspace;
 
 use gpui::{
@@ -185,6 +188,7 @@ struct ConsoleTab {
     rdp: Option<rdp_session::Control>,
     monitor: ui::MonitorView,
     dual_confirmed: bool,
+    vnc_screens: Option<[session::Screen; 2]>,
     fullscreen_size: Option<rdp_session::Desktop>,
     hidpi: bool,
     restored: bool,
@@ -302,7 +306,7 @@ enum Overlay {
     Tools(Box<ui::Tools>),
     Fullscreen(ui::FullscreenMenu),
     Remotes(Box<ui::RemoteManager>),
-    Rdp(Box<ui::RdpDialog>),
+    Direct(Box<ui::DirectDialog>),
 }
 
 impl Overlay {
@@ -328,7 +332,7 @@ struct ConsoleLayout {
     bounds: Bounds<gpui::Pixels>,
     serial: u64,
     frame_size: Option<(u32, u32)>,
-    monitor: ui::MonitorView,
+    screen: Option<session::Screen>,
 }
 
 fn guest_position(
@@ -387,6 +391,7 @@ struct Workspace {
     bindings: shortcuts::Bindings,
     incus: IncusProvider,
     inventory: inventory::Inventory,
+    vnc: vnc::VncProvider,
     rdp: rdp::RdpProvider,
     rdp_section: ui::RdpSection,
     rdp_activity_write: Option<gpui::Task<()>>,
@@ -499,6 +504,7 @@ impl Workspace {
             tab_scroll: gpui::ScrollHandle::new(),
             reveal_tab: false,
             active: None,
+            vnc: Default::default(),
             rdp: Default::default(),
             rdp_section: Default::default(),
             rdp_activity_write: None,
@@ -796,7 +802,7 @@ impl Workspace {
             if let Some(tab) = self.active_tab_mut()
                 && tab.monitor.detached()
             {
-                tab.monitor = ui::MonitorView::Both;
+                tab.monitor = tab.default_monitor();
             }
         }
         let previous = self.active_tab().map(|tab| tab.serial);
@@ -842,7 +848,7 @@ impl Workspace {
                 true
             }
             Overlay::Tools(_)
-            | Overlay::Rdp(_)
+            | Overlay::Direct(_)
             | Overlay::Remotes(_)
             | Overlay::Details { .. }
             | Overlay::Rename { .. }
@@ -1033,7 +1039,7 @@ impl Workspace {
             .failure()
             .unwrap_or_else(|| "控制台连接已断开".into());
         let id = tab.id.clone();
-        if matches!(id, Resource::Rdp(_)) {
+        if matches!(id, Resource::Rdp(_) | Resource::Vnc(_)) {
             if self.active.as_ref() == Some(&id) {
                 self.release_input()
             }
@@ -1046,6 +1052,7 @@ impl Workspace {
             tab.rdp = None;
             tab.monitor = Default::default();
             tab.dual_confirmed = false;
+            tab.vnc_screens = None;
             tab.quality = Default::default();
             tab.reconnecting = None;
             tab.disconnected = Some(reason);
@@ -1175,6 +1182,7 @@ impl Workspace {
             rdp: None,
             monitor: Default::default(),
             dual_confirmed: false,
+            vnc_screens: None,
             fullscreen_size: None,
             hidpi: false,
             restored: false,
@@ -1227,10 +1235,10 @@ impl Workspace {
         }
     }
 
-    fn watch_frames(
+    fn watch_frames<F: Into<session::ConsoleFrame> + 'static>(
         &self,
         serial: u64,
-        mut frames: futures::channel::mpsc::UnboundedReceiver<Arc<RenderImage>>,
+        mut frames: futures::channel::mpsc::UnboundedReceiver<F>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -1247,9 +1255,20 @@ impl Workspace {
 
                 let still_open = this
                     .update(cx, |state, cx| {
-                        let Some(tab) = state.tabs.iter_mut().find(|t| t.serial == serial) else {
+                        let Some(index) = state.tabs.iter().position(|t| t.serial == serial) else {
                             return false;
                         };
+                        let session::ConsoleFrame { image, screens } = image.into();
+                        if state.tabs[index].vnc_screens != screens {
+                            if state.active.as_ref() == Some(&state.tabs[index].id) {
+                                state.release_input();
+                                state.console_layout.set(None);
+                            }
+                            let tab = &mut state.tabs[index];
+                            tab.vnc_screens = screens;
+                            tab.monitor = tab.default_monitor();
+                        }
+                        let tab = &mut state.tabs[index];
                         if tab.frame.is_none() {
                             state.history.log(serial, &tab.id, "已收到首帧");
                         }
@@ -1455,19 +1474,19 @@ impl Workspace {
         if tab.challenge.is_some() {
             return false;
         }
-        let Some(size) = tab.frame_size() else {
+        let Some(screen) = tab.screen() else {
             return false;
         };
         let Some(layout) = self.console_layout.get() else {
             return false;
         };
         if layout.serial != tab.serial
-            || layout.frame_size != Some(size)
-            || layout.monitor != tab.monitor
+            || layout.frame_size != tab.frame_size()
+            || layout.screen != Some(screen)
         {
             return false;
         }
-        let Some((x, y)) = layout.monitor.position(layout.bounds, size, position) else {
+        let Some((x, y)) = screen.position(layout.bounds, position) else {
             return false;
         };
         tab.handle.send_input(InputEvent::MouseMotion { x, y });
@@ -1542,7 +1561,7 @@ impl Workspace {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        if tab.rdp.is_some() {
+        if tab.rdp.is_some() || matches!(tab.id, Resource::Vnc(_)) {
             tab.horizontal_remainder += horizontal;
             let ticks = tab.horizontal_remainder.trunc();
             tab.horizontal_remainder -= ticks;
@@ -1779,7 +1798,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Both providers participate in quick open. Show available targets first.
+    /// All providers participate in quick open. Show available targets first.
     fn palette_matches(&self) -> Vec<Choice> {
         let Some(palette) = self.overlay.palette() else {
             return vec![];
@@ -1801,6 +1820,16 @@ impl Workspace {
                     .filter(|p| p.matches(&needle))
                     .map(|p| Choice {
                         id: Resource::Rdp(Arc::new(p.clone())),
+                        state: None,
+                    }),
+            )
+            .chain(
+                self.vnc
+                    .items
+                    .iter()
+                    .filter(|p| p.matches(&needle))
+                    .map(|p| Choice {
+                        id: Resource::Vnc(Arc::new(p.clone())),
                         state: None,
                     }),
             )
@@ -1830,6 +1859,7 @@ impl Workspace {
     fn open_choice(&mut self, row: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         self.close_palette(window, cx);
         match &row.id {
+            Resource::Vnc(profile) => self.open_vnc_profile(profile, window, cx),
             Resource::Rdp(profile) => self.open_profile(profile, window, cx),
             Resource::Incus { .. } => self.open_vm_row(&row.id, window, cx),
         }
@@ -2002,7 +2032,7 @@ impl Render for Workspace {
             .children(self.render_details(cx))
             .children(self.render_rename(cx))
             .children(self.render_remotes(cx))
-            .children(self.render_rdp(cx))
+            .children(self.render_direct(cx))
             .children(self.render_tools(cx))
             .when(matches!(self.overlay, Overlay::RemoteSwitcher), |el| {
                 el.child(self.render_remote_switcher(cx))
@@ -2041,6 +2071,7 @@ fn main() {
                         scancode::HostLayout::detect(),
                     );
                     state.rdp = rdp::RdpProvider::load();
+                    state.vnc = vnc::VncProvider::open(profiles::config_path("vnc.json"));
                     state.load_bindings();
                     state.restore_workspace(remotes_loaded);
                     cx.on_app_quit(|s, _| {

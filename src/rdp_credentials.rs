@@ -1,23 +1,11 @@
 //! Passwords are never part of a serializable Profile. A random reference
 //! and the exact endpoint and account bind one keychain item to a profile.
+use crate::profiles::Action;
 use crate::rdp::{Profile, RdpProvider};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 type Secret = Zeroizing<String>;
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Action {
-    Save,
-    Connect,
-    SaveConnect,
-    Delete,
-}
-impl Action {
-    pub fn connects(self) -> bool {
-        matches!(self, Self::Connect | Self::SaveConnect)
-    }
-}
 
 pub struct Request {
     pub action: Action,

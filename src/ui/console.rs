@@ -120,7 +120,7 @@ impl Workspace {
             }
             if companion {
                 if self.bindings.find(key) == Some(Shortcut::Close) && !event.is_held {
-                    self.change_monitor(crate::ui::MonitorView::Both, cx);
+                    self.restore_monitor(cx);
                 }
             } else if !event.is_held {
                 self.handle_shortcut(&event.keystroke, window, cx);
@@ -153,7 +153,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let active = tab.map(|t| &t.id) == self.active.as_ref();
         let frame = tab.and_then(|t| t.frame.clone());
-        let monitor = tab.map(|t| t.monitor).unwrap_or_default();
+        let region = tab.and_then(crate::ConsoleTab::screen);
         let has_tab = tab.is_some();
         let connecting = !self.connecting.is_empty();
         let serial = tab.map_or(0, |t| t.serial);
@@ -185,7 +185,7 @@ impl Workspace {
                                 bounds,
                                 serial,
                                 frame_size,
-                                monitor,
+                                screen: region,
                             }));
                         }
                         if let Some(resize) = resize {
@@ -207,8 +207,10 @@ impl Workspace {
                 .absolute()
                 .size_full()
             })
-            .when_some(frame, |el, frame| el.child(monitor.image(frame)))
-            .when(active, |el| el.children(self.render_rdp_state(cx)))
+            .when_some(frame.zip(region), |el, (frame, region)| {
+                el.child(region.image(frame))
+            })
+            .when(active, |el| el.children(self.render_direct_state(cx)))
             .when_some(waiting, |el, t| {
                 let pending = self.connecting.iter().find(|p| p.id == t.id);
                 let el = el
@@ -280,7 +282,7 @@ impl Workspace {
                         .child(div().text_color(theme::dim()).child(if connecting {
                             "正在连接…"
                         } else {
-                            "选择虚拟机或连接 Windows 远程桌面"
+                            "选择虚拟机或连接远程桌面"
                         }))
                         .when(!connecting, |el| {
                             el.child(
@@ -307,6 +309,15 @@ impl Workspace {
                                             .on_click(cx.listener(|s, _, w, cx| {
                                                 s.open_rdp(None, None, w, cx)
                                             })),
+                                    )
+                                    .child(
+                                        super::remotes::button("start-vnc", "＋ 连接 VNC", false)
+                                            .py_2()
+                                            .text_sm()
+                                            .bg(theme::panel())
+                                            .on_click(
+                                                cx.listener(|s, _, w, cx| s.open_vnc(None, w, cx)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -378,7 +389,9 @@ impl Workspace {
                                 cx.listener(move |state, event: &gpui::MouseUpEvent, _, _| {
                                     // A coalesced drag may end past the last mouse-move.
                                     if state.pressed_buttons.contains(&spice_button)
-                                        && state.active_tab().is_some_and(|t| t.rdp.is_some())
+                                        && state.active_tab().is_some_and(|t| {
+                                            !matches!(t.id, crate::Resource::Incus { .. })
+                                        })
                                     {
                                         state.send_mouse_motion(event.position);
                                     }

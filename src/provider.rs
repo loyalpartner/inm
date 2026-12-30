@@ -1,5 +1,5 @@
 //! Resource identity and presentation in the workspace. The Incus API
-//! continues to use server-local VmIds. RDP tabs snapshot their target so
+//! continues to use server-local VmIds. RDP and VNC tabs snapshot their target so
 //! profile edits cannot silently retarget an established connection.
 use crate::{VmId, Workspace, incus::Status, rdp::Profile};
 use gpui::SharedString;
@@ -9,18 +9,30 @@ use std::sync::Arc;
 pub enum Resource {
     Incus { remote: SharedString, vm: VmId },
     Rdp(Arc<Profile>),
+    Vnc(Arc<crate::vnc::Profile>),
 }
 
 impl Resource {
+    pub fn protocol(&self) -> &'static str {
+        match self {
+            Self::Incus { .. } => "SPICE",
+            Self::Rdp(_) => "RDP",
+            Self::Vnc(_) => "VNC",
+        }
+    }
+
     pub fn name(&self) -> SharedString {
         match self {
             Self::Incus { vm, .. } => vm.name.clone(),
+            Self::Vnc(p) => p.title().to_owned().into(),
             Self::Rdp(p) => p.title().to_owned().into(),
         }
     }
     pub fn group(&self) -> SharedString {
         match self {
             Self::Incus { remote, vm } => format!("Incus · {remote}/{}", vm.project).into(),
+            Self::Vnc(p) if p.group.is_empty() => "VNC".into(),
+            Self::Vnc(p) => format!("VNC · {}", p.group).into(),
             Self::Rdp(p) if p.group.is_empty() => "RDP".into(),
             Self::Rdp(p) => format!("RDP · {}", p.group).into(),
         }
@@ -28,6 +40,7 @@ impl Resource {
     pub fn detail(&self) -> SharedString {
         match self {
             Self::Incus { .. } => self.group(),
+            Self::Vnc(p) => format!("{} · {}", self.group(), p.address).into(),
             Self::Rdp(p) => format!("{} · {} @ {}", self.group(), p.username, p.address).into(),
         }
     }
@@ -36,6 +49,7 @@ impl Resource {
             Self::Incus { remote, vm } => {
                 crate::ui::element_id(vm, &format!("{prefix}-incus-{}:{remote}", remote.len()))
             }
+            Self::Vnc(p) => format!("{prefix}-vnc-{}", p.id).into(),
             Self::Rdp(p) => format!("{prefix}-rdp-{}", p.id).into(),
         }
     }

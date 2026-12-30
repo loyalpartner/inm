@@ -381,20 +381,23 @@ impl Workspace {
                             )
                         },
                     )
-                    .when(ready && width >= px(380.), |bar| {
-                        bar.when(
-                            width >= px(if tab.dual_ready() { 1260. } else { 1100. }),
-                            |bar| {
-                                bar.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::dim())
-                                        .child(tab.handle.audio.status().label()),
-                                )
-                            },
-                        )
-                        .child(self.audio_button(tab, cx))
-                    })
+                    .when(
+                        ready && !matches!(tab.id, crate::Resource::Vnc(_)) && width >= px(380.),
+                        |bar| {
+                            bar.when(
+                                width >= px(if tab.dual_ready() { 1260. } else { 1100. }),
+                                |bar| {
+                                    bar.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::dim())
+                                            .child(tab.handle.audio.status().label()),
+                                    )
+                                },
+                            )
+                            .child(self.audio_button(tab, cx))
+                        },
+                    )
                     .when(ready && width >= px(240.), |bar| {
                         bar.child(divider())
                             .child(

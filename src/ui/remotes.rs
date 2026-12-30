@@ -25,7 +25,8 @@ pub(super) fn button(
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
-    let primary = id == "add-remote" || id == "remote-save" || id == "rdp-connect";
+    let primary =
+        id == "add-remote" || id == "remote-save" || id == "rdp-connect" || id == "vnc-connect";
     div()
         .debug_selector(|| id.to_string())
         .id(id)
