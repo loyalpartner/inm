@@ -6,14 +6,12 @@
 # stale silently — it sat on v0.1.0 through two releases before anyone
 # noticed, meaning `brew install` was shipping code two versions old.
 #
-# The sha256 is of the tag's GitHub-generated source tarball. Verified for
-# v0.3.3 against both a fresh download and the checksum release.yml computed
-# for the AUR package from the same tarball.
+# Use the same GitHub source archive and sha256 as the AUR package.
 class Inm < Formula
-  desc "Native manager for Incus virtual machines with the SPICE console embedded"
+  desc "Remote desktop client for VNC, Windows RDP and Incus SPICE"
   homepage "https://github.com/loyalpartner/inm"
-  url "https://github.com/loyalpartner/inm/archive/refs/tags/v0.3.3.tar.gz"
-  sha256 "dd6af746f9c492f38b781b3daba8f4ab9478fac2878f0403d5dde01740f125ea"
+  url "https://github.com/loyalpartner/inm/archive/refs/tags/v0.5.0.tar.gz"
+  sha256 "eca5637c42dadbbd2a90eba76d2666378717ca300a832a1ed5a92825e49a2772"
   license "MIT"
 
   depends_on "cmake" => :build
