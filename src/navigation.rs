@@ -1,6 +1,8 @@
 //! One navigation model for the sidebar and quick open. Session identity and
 //! provider-specific commands remain with their respective providers.
 mod activity;
+mod search;
+pub(crate) use search::Query;
 
 use crate::{Choice, Resource, VmId, Workspace, profiles};
 use activity::Ranking;
@@ -67,10 +69,10 @@ impl Source {
 }
 
 impl Workspace {
-    fn choices(&self, source: Source, needle: &str) -> Vec<Choice> {
+    fn choices(&self, source: Source, query: &Query) -> Vec<Choice> {
         let mut rows = Vec::new();
         if matches!(source, Source::All | Source::Incus) {
-            rows.extend(self.matching_vms(needle).map(|(remote, vm)| Choice {
+            rows.extend(self.matching_vms(query).map(|(remote, vm)| Choice {
                 id: Resource::Incus {
                     remote: remote.clone(),
                     vm: vm.id.clone(),
@@ -84,7 +86,7 @@ impl Workspace {
                 self.rdp
                     .items
                     .iter()
-                    .filter(|p| p.matches(needle))
+                    .filter(|p| p.matches(query))
                     .map(|p| Choice::direct(Resource::Rdp(Arc::new(p.clone())))),
             );
         }
@@ -93,7 +95,7 @@ impl Workspace {
                 self.vnc
                     .items
                     .iter()
-                    .filter(|p| p.matches(needle))
+                    .filter(|p| p.matches(query))
                     .map(|p| Choice::direct(Resource::Vnc(Arc::new(p.clone())))),
             );
         }
@@ -104,16 +106,15 @@ impl Workspace {
         let Some(palette) = self.overlay.palette() else {
             return;
         };
-        let needle = palette.query.trim().to_lowercase();
-        let mut matches = self.choices(Source::All, &needle);
+        let query = Query::new(&palette.query);
+        let mut matches = self.choices(Source::All, &query);
         let ranking = self.nav.activity.ranking();
         // Rank before truncating, even for inventories larger than the palette.
         matches.sort_by_cached_key(|row| {
             let name = row.id.name().to_lowercase();
-            let exact = !needle.is_empty() && name == needle;
             (
                 !row.available(),
-                !exact,
+                query.title_rank(&name),
                 ranking.order(self.nav_key(&row.id).as_ref(), &self.nav.activity),
                 name,
             )
@@ -135,7 +136,7 @@ impl Workspace {
     }
 
     pub(crate) fn rebuild_sidebar(&mut self) {
-        let choices = self.choices(self.nav.source, &self.filter.trim().to_lowercase());
+        let choices = self.choices(self.nav.source, &Query::new(&self.filter));
         let hints = Resource::name_hints(choices.iter().map(|row| &row.id));
         let mut rows: Vec<_> = choices
             .into_iter()

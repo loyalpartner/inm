@@ -23,6 +23,10 @@ switching back is instant.
   `⌘F` to search the current list or `⌘P` to search across all sources.
   Hover for details and actions, or right-click for the full menu. Use **＋**
   to add a connection or an Incus remote.
+- **Pinyin search** — type `beijing`, `bj`, or `bjwin11` to find `北京-Win11`
+  in either search box. Both also search saved groups, RDP usernames, Incus
+  remotes, projects and cluster members. Matching is local and case-insensitive.
+  Quick open gives a literal title priority over a pinyin match.
 - **Favorites and usage** — click **☆** to pin a connection. Within pinned
   and unpinned rows, frequently used machines come first. Each successful
   session counts once when its first frame arrives. The weight of a visit

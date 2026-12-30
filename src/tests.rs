@@ -2947,3 +2947,56 @@ fn same_names_across_repeated_projects_use_both_remote_and_project() {
     assert_eq!(labels[0].as_ref().unwrap(), "home/alpha");
     assert_eq!(labels[3].as_ref().unwrap(), "work/beta");
 }
+
+#[gpui::test]
+fn pinyin_search_respects_sidebar_filters_and_global_palette_identity(cx: &mut TestAppContext) {
+    use navigation::Source;
+    let (view, cx) = cx.add_window_view(manager);
+    let rdp = rdp::Profile::new(None, "win-host", "张三", "北京", "办公").unwrap();
+    let vnc = vnc::Profile::new(None, "mac-host", "北京-Mac", "研发").unwrap();
+    cx.update(|_, app| {
+        view.update(app, |s, cx| {
+            s.rdp.items.push(rdp.clone());
+            s.vnc.items.push(vnc.clone());
+            let mut vm = s.incus.vms[0].clone();
+            vm.id.project = "北京".into();
+            vm.location = "上海".into();
+            s.set_vms(vec![vm]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-f b j");
+    assert_eq!(cx.update(|_, app| view.read(app).nav.rows.len()), 3);
+    click_ui(cx, "source-vnc");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        assert_eq!(s.nav.rows.len(), 1);
+        assert!(matches!(&s.nav.rows[0].choice.id, Resource::Vnc(p) if p.id == vnc.id));
+    });
+    cx.simulate_keystrokes("cmd-p b e i j i n g");
+    cx.update(|_, app| {
+        let s = view.read(app);
+        let palette = s.overlay.palette().unwrap();
+        assert_eq!(palette.rows.len(), 3);
+        assert!(matches!(&palette.selected, Some(Resource::Rdp(p)) if p.id == rdp.id));
+        assert!(s.nav.source == Source::Vnc);
+        assert_eq!(s.filter, "bj");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, app| {
+        view.update(app, |s, _| {
+            s.nav.source = Source::All;
+            for (term, kind) in [
+                ("shanghai", Source::Incus),
+                ("zhangsan", Source::Rdp),
+                ("yanfa", Source::Vnc),
+            ] {
+                s.filter = term.into();
+                s.rebuild_sidebar();
+                assert_eq!(s.nav.rows.len(), 1, "{term}");
+                assert!(kind.includes(s.nav.rows[0].key.as_ref().unwrap()));
+            }
+        })
+    });
+}

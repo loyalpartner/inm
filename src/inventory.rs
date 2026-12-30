@@ -211,17 +211,15 @@ impl Workspace {
 
     pub(crate) fn matching_vms<'a>(
         &'a self,
-        needle: &'a str,
+        query: &'a crate::navigation::Query,
     ) -> impl Iterator<Item = (&'a SharedString, &'a Vm)> {
         self.servers().into_iter().flat_map(move |(name, vms)| {
-            let all = needle.is_empty()
-                || "incus".contains(needle)
-                || name.to_lowercase().contains(needle);
+            let all = query.matches("incus") || query.matches(name);
             vms.iter()
                 .filter(move |vm| {
-                    all || vm.id.name.to_lowercase().contains(needle)
-                        || vm.id.project.to_lowercase().contains(needle)
-                        || vm.location.to_lowercase().contains(needle)
+                    all || query.matches(&vm.id.name)
+                        || query.matches(&vm.id.project)
+                        || query.matches(&vm.location)
                 })
                 .map(move |vm| (name, vm))
         })

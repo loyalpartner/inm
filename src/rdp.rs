@@ -67,7 +67,7 @@ impl Profile {
             &self.name
         }
     }
-    pub fn matches(&self, needle: &str) -> bool {
+    pub fn matches(&self, query: &crate::navigation::Query) -> bool {
         [
             "rdp",
             &self.name,
@@ -76,7 +76,7 @@ impl Profile {
             &self.username,
         ]
         .iter()
-        .any(|s| s.to_lowercase().contains(needle))
+        .any(|s| query.matches(s))
     }
 }
 

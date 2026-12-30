@@ -41,10 +41,10 @@ impl Profile {
         }
     }
 
-    pub fn matches(&self, needle: &str) -> bool {
+    pub fn matches(&self, query: &crate::navigation::Query) -> bool {
         ["vnc", &self.name, &self.address, &self.group]
             .iter()
-            .any(|s| s.to_lowercase().contains(needle))
+            .any(|s| query.matches(s))
     }
 }
 
