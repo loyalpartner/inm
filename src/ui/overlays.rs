@@ -535,7 +535,8 @@ impl Workspace {
                                 .border_color(theme::accent())
                                 .text_sm()
                                 .text_color(theme::text())
-                                .child(name),
+                                .cursor_text()
+                                .child(super::input_text(name, "新名称", Some(&self.rename_focus))),
                         )
                         .child(
                             div()
@@ -549,12 +550,14 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let matches = self.palette_matches();
-        let palette = self.overlay.palette();
-        let selected = palette.and_then(|p| p.position(&matches));
-        let missing = palette.is_some_and(|p| p.selected.is_some()) && selected.is_none();
-        let query = palette.map(|p| p.query.clone()).unwrap_or_default();
+    pub(crate) fn render_palette(
+        &self,
+        palette: &crate::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = palette.position();
+        let missing = palette.selected.is_some() && selected.is_none();
+        let query = palette.query.clone();
 
         div()
             .absolute()
@@ -581,6 +584,7 @@ impl Workspace {
                         }),
                     )
                     .w(px(520.0))
+                    .max_w(gpui::relative(0.95))
                     .flex()
                     .flex_col()
                     .rounded_lg()
@@ -595,22 +599,18 @@ impl Workspace {
                             .py_2()
                             .border_b_1()
                             .border_color(theme::border())
-                            .text_color(if query.is_empty() {
-                                theme::faint()
-                            } else {
-                                theme::text()
-                            })
+                            .text_color(theme::text())
                             .flex()
-                            .flex_row()
-                            .justify_between()
+                            .gap_2()
                             .items_center()
-                            .child(if query.is_empty() {
-                                "跳转到虚拟机或远程桌面…".to_string()
-                            } else {
-                                query
-                            })
+                            .child(div().min_w_0().flex_1().child(super::input_text(
+                                query,
+                                "跳转到虚拟机或远程桌面…",
+                                Some(&self.palette_focus),
+                            )))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(theme::faint())
                                     .child(if missing {
@@ -620,7 +620,8 @@ impl Workspace {
                                     }),
                             ),
                     )
-                    .children(matches.into_iter().enumerate().map(|(i, vm)| {
+                    .children(palette.rows.iter().enumerate().map(|(i, vm)| {
+                        let vm = vm.clone();
                         let is_selected = Some(i) == selected;
                         let running = vm.available();
 
@@ -652,12 +653,15 @@ impl Workspace {
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(if running { theme::text() } else { theme::dim() })
+                                    .truncate()
                                     .child(vm.id.name()),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::faint())
+                                    .max_w(gpui::relative(0.60))
+                                    .truncate()
                                     .child(vm.id.detail()),
                             )
                             .on_click(cx.listener(move |state, _, window, cx| {
@@ -667,115 +671,6 @@ impl Workspace {
             )
     }
 
-    /// A small dropdown under the sidebar header listing every remote from
-    /// `config.yml`. Deliberately simpler than the palette — no search, no
-    /// keyboard nav — since it's a short, low-frequency list.
-    pub(crate) fn render_remote_switcher(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        let Overlay::RemoteSwitcher(anchor) = self.overlay else {
-            return None;
-        };
-        let height = window.viewport_size().height;
-        let top = (anchor + px(14.)).min((height - px(160.)).max(px(0.)));
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .child(
-                    div()
-                        .on_mouse_down_out(cx.listener(|state, _, window, cx| {
-                            state.dismiss_overlay(window);
-                            cx.notify();
-                        }))
-                        .absolute()
-                        .id("remote-list")
-                        .max_h((height - top - px(8.)).max(px(0.)))
-                        .overflow_y_scroll()
-                        .top(top)
-                        .left(px(12.0))
-                        .w(px(super::sidebar::WIDTH - 24.))
-                        .flex()
-                        .flex_col()
-                        .py_1()
-                        .rounded_lg()
-                        .bg(theme::panel())
-                        .border_1()
-                        .border_color(theme::border())
-                        .shadow_lg()
-                        .child(
-                            div()
-                                .id("manage-remotes")
-                                .debug_selector(|| "manage-remotes".into())
-                                .px_3()
-                                .py_2()
-                                .flex_shrink_0()
-                                .text_sm()
-                                .cursor_pointer()
-                                .text_color(theme::accent())
-                                .hover(|s| s.bg(theme::hover()))
-                                .child("管理远端…")
-                                .on_click(cx.listener(|state, _, window, cx| {
-                                    state.open_remotes(window, cx)
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("all-remotes")
-                                .debug_selector(|| "all-remotes".into())
-                                .px_3()
-                                .py_1p5()
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(if self.inventory.all {
-                                    theme::accent()
-                                } else {
-                                    theme::text()
-                                })
-                                .hover(|s| s.bg(theme::hover()))
-                                .child("全部远端")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.dismiss_overlay(w);
-                                    s.show_inventory(true, cx);
-                                    s.refresh(w, cx);
-                                })),
-                        )
-                        .children(self.incus.remotes.iter().map(|entry| {
-                            let name = SharedString::from(entry.name.clone());
-                            let is_current =
-                                !self.inventory.all && name == self.incus.current_remote;
-                            let name_for_click = name.clone();
-                            div()
-                                .id(SharedString::from(format!("remote-{name}")))
-                                .debug_selector(|| format!("remote-{name}"))
-                                .flex_shrink_0()
-                                .truncate()
-                                .px_3()
-                                .py_1p5()
-                                .text_sm()
-                                .cursor_pointer()
-                                .text_color(if is_current {
-                                    theme::accent()
-                                } else {
-                                    theme::text()
-                                })
-                                .hover(|s| s.bg(theme::hover()))
-                                .child(name)
-                                .on_click(cx.listener(move |state, _, window, cx| {
-                                    state.switch_remote(name_for_click.clone(), window, cx);
-                                }))
-                        })),
-                ),
-        )
-    }
-}
-
-impl Workspace {
     pub(crate) fn render_profile_menu(
         &self,
         window: &Window,

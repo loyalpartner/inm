@@ -116,13 +116,16 @@ impl Workspace {
                     }
                 };
                 let id = prepared.profile.id;
-                let saved = matches!(action, Action::Save | Action::SaveConnect);
-                let previous = s.rdp.items.iter().find(|p| p.id == id);
-                let added = saved && previous.is_none();
-                let forget = action == Action::Delete
-                    || (saved && previous.is_some_and(|p| !p.same_target(&prepared.profile)));
-                s.rdp.items = provider.items;
-                s.profile_changed(Key::Rdp(id), &prepared.profile.group, added, forget, cx);
+                // A one-off connection never changes the saved profiles or
+                // commits pending ranking changes to the visible sidebar.
+                if action != Action::Connect {
+                    let previous = s.rdp.items.iter().find(|p| p.id == id);
+                    let added = previous.is_none() && action != Action::Delete;
+                    let forget = action == Action::Delete
+                        || previous.is_some_and(|p| !p.same_target(&prepared.profile));
+                    s.rdp.items = provider.items;
+                    s.profile_changed(Key::Rdp(id), added, forget, cx);
+                }
                 if let Some(warning) = prepared.warning {
                     s.report_error(warning)
                 }

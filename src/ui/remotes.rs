@@ -75,6 +75,11 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn add_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_remotes(window, cx);
+        self.edit_remote(Action::Add, String::new(), cx);
+    }
+
     fn edit_remote(&mut self, action: Action, name: String, cx: &mut Context<Self>) {
         let Overlay::Remotes(m) = &mut self.overlay else {
             return;
@@ -157,13 +162,19 @@ impl Workspace {
             }
             "v" if shortcut => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    *field = text.trim().chars().take(16385).collect();
+                    let text = text.trim();
+                    if text.len() > 16384 || text.chars().any(char::is_control) {
+                        m.error = Some("请粘贴单行内容，最多 16384 字节".into());
+                        cx.notify();
+                        return;
+                    }
+                    *field = text.to_owned();
                 }
             }
             _ if !shortcut => {
                 if let Some(text) = &key.key_char
                     && !text.chars().any(char::is_control)
-                    && field.len() < 16385
+                    && field.len() + text.len() <= 16384
                 {
                     field.push_str(text);
                 }
@@ -187,6 +198,20 @@ impl Workspace {
         if let Err(e) = change.validate(&self.incus.remotes, &self.incus.current_remote) {
             m.error = Some(e);
             m.form = Some(change);
+            cx.notify();
+            return;
+        }
+        // Saving the current URL is a no-op. Running set-url here used to
+        // discard both the favorites and the scores of an unchanged server.
+        if change.action == Action::Address
+            && self
+                .incus
+                .remotes
+                .iter()
+                .any(|r| r.name == change.name && r.address == change.value)
+        {
+            m.error = None;
+            m.notice = Some("远端地址未更改".into());
             cx.notify();
             return;
         }
@@ -230,10 +255,15 @@ impl Workspace {
                     }
                     fallback
                 });
-                if matches!(
-                    change.action,
-                    Action::Rename | Action::Remove | Action::Address
-                ) && let Some(endpoint) = state.endpoint(&change.name)
+                let address_changed = change.action == Action::Address
+                    && state
+                        .incus
+                        .remotes
+                        .iter()
+                        .find(|r| r.name == change.name)
+                        .is_some_and(|old| !entries.iter().any(|r| r.same_target(old)));
+                if (address_changed || matches!(change.action, Action::Rename | Action::Remove))
+                    && let Some(endpoint) = state.endpoint(&change.name)
                 {
                     state.record_activity(
                         crate::navigation::Change::RenameRemote {
@@ -258,7 +288,7 @@ impl Workspace {
                         state.incus.current_remote = change.value.into();
                     }
                     // The renamed entry may already match the reloaded list.
-                    state.show_inventory(state.inventory.all, cx);
+                    state.reload_inventory(cx);
                 }
                 state.replace_remotes(entries, window, cx);
             })
@@ -332,29 +362,30 @@ impl Workspace {
         } else if let Some(form) = &m.form {
             let field =
                 |id: &'static str, content: String, placeholder: &'static str, name: bool| {
-                    let empty = content.is_empty();
+                    let selected = m.editing_name == name;
                     div()
                         .id(id)
+                        .debug_selector(move || id.to_string())
                         .px_3()
                         .py_2()
                         .bg(theme::bg())
                         .border_1()
                         .rounded_md()
                         .cursor_text()
-                        .truncate()
-                        .border_color(if m.editing_name == name {
+                        .border_color(if selected {
                             theme::accent()
                         } else {
                             theme::border()
                         })
-                        .text_color(if empty { theme::dim() } else { theme::text() })
-                        .child(if empty {
-                            placeholder.to_owned()
-                        } else {
-                            content
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
+                        .text_color(theme::text())
+                        .child(super::input_text(
+                            content,
+                            placeholder,
+                            selected.then_some(&self.remote_focus),
+                        ))
+                        .on_click(cx.listener(move |s, _, w, cx| {
                             if let Overlay::Remotes(m) = &mut s.overlay {
+                                w.focus(&s.remote_focus);
                                 m.editing_name = name;
                                 cx.notify();
                             }
@@ -594,4 +625,24 @@ impl Workspace {
                 .child(panel),
         )
     }
+}
+
+#[gpui::test]
+fn saving_an_unchanged_remote_keeps_history_and_skips_the_cli(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(crate::tests::manager);
+    cx.update(|w, app| {
+        view.update(app, |s, cx| {
+            s.incus.remotes[0].address = "https://example.test:8443".into();
+            let key = s.vm_key("mock", &s.incus.vms[0].id).unwrap();
+            s.nav.activity.favorites.insert(key.clone());
+            s.overlay = Overlay::Remotes(Box::default());
+            s.edit_remote(Action::Address, "mock".into(), cx);
+            s.save_remote(w, cx);
+            let Overlay::Remotes(m) = &s.overlay else {
+                panic!()
+            };
+            assert!(!m.busy && m.error.is_none() && m.form.is_none());
+            assert!(s.nav.activity.favorites.contains(&key));
+        })
+    });
 }

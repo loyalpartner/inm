@@ -1,28 +1,26 @@
-//! Everything that draws.
-//!
-//! Split out of `main.rs`, which had grown to 2800 lines with more than half
-//! of it rendering — the state machine and the widgets that show it were
-//! interleaved to the point where neither could be read on its own. The
-//! `Workspace` methods here are the same ones as before, just grouped by
-//! what they draw.
+//! Workspace views and shared controls.
 
 mod chrome;
 mod clipboard;
 mod console;
 mod direct;
 mod fullscreen;
+mod input;
 mod monitors;
 mod overlays;
 mod rdp;
+mod remotes;
 mod sidebar;
 mod tools;
 mod vnc;
-pub(crate) use tools::Tools;
-mod remotes;
+
 pub(crate) use direct::DirectDialog;
 pub(crate) use fullscreen::{Fullscreen, FullscreenMenu};
+use input::input_text;
 pub(crate) use monitors::MonitorView;
 pub(crate) use remotes::RemoteManager;
+pub(crate) use sidebar::SidebarMenu;
+pub(crate) use tools::Tools;
 
 use gpui::{IntoElement, SharedString, Styled, div, px};
 

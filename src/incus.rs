@@ -42,6 +42,10 @@ pub enum Status {
 }
 
 impl Status {
+    pub fn startable(self) -> bool {
+        matches!(self, Self::Stopped | Self::Other)
+    }
+
     fn parse(raw: &str) -> Self {
         match raw {
             "Running" => Status::Running,
@@ -57,8 +61,7 @@ pub struct Vm {
     pub id: VmId,
     pub state: Status,
     /// Cluster member hosting this instance; empty when the daemon is not
-    /// clustered. Shown in the sidebar so the fleet's layout is visible
-    /// without opening each instance.
+    /// clustered. Searchable and shown in the sidebar tooltip.
     pub location: SharedString,
 }
 
@@ -71,7 +74,7 @@ impl Vm {
     /// Whether starting it is a thing the user can meaningfully ask for — false
     /// while it is already on its way up or down.
     pub fn startable(&self) -> bool {
-        matches!(self.state, Status::Stopped | Status::Other)
+        self.state.startable()
     }
 }
 

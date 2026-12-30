@@ -89,7 +89,7 @@ impl Workspace {
                 self.overlay,
                 Overlay::ContextMenu { .. }
                     | Overlay::ProfileMenu { .. }
-                    | Overlay::RemoteSwitcher(_)
+                    | Overlay::SidebarMenu(..)
             ) {
                 self.dismiss_overlay(window);
             }

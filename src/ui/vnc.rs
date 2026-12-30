@@ -102,13 +102,7 @@ impl Workspace {
                 let forget = action == Action::Delete
                     || previous.is_some_and(|p| p.address != profile.address);
                 s.vnc = provider;
-                s.profile_changed(
-                    Key::Vnc { vnc: profile.id },
-                    &profile.group,
-                    added,
-                    forget,
-                    cx,
-                );
+                s.profile_changed(Key::Vnc { vnc: profile.id }, added, forget, cx);
                 if action == Action::SaveConnect {
                     return s.start_vnc(profile, w, cx);
                 }

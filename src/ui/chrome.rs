@@ -10,7 +10,7 @@ use gpui::{
 
 use gpui::rgb;
 
-use crate::{Overlay, Severity, Workspace, theme, toggle_collapsed};
+use crate::{Overlay, Severity, Workspace, theme};
 
 #[derive(Clone)]
 struct TabDrag {
@@ -32,67 +32,13 @@ impl gpui::Render for TabDrag {
 }
 
 impl Workspace {
-    /// The titlebar strip: window chrome, sidebar toggle, and the tabs —
-    /// grouped by project the way Chrome groups tabs, since a project is
-    /// exactly the "these belong together" boundary here.
     pub(crate) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let reveal = std::mem::take(&mut self.reveal_tab);
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        let mut current: Option<SharedString> = None;
-
-        for (index, tab) in self.tabs.iter().enumerate() {
+        let hints = crate::Resource::name_hints(self.tabs.iter().map(|t| &t.id));
+        for (index, (tab, hint)) in self.tabs.iter().zip(hints).enumerate() {
             let serial = tab.serial;
-            let project = tab.id.group();
-            let color = theme::group(&project);
             let is_active = self.active.as_ref() == Some(&tab.id);
-            let collapsed = self.collapsed_groups.contains(&project);
-
-            // Group header: a coloured pill introducing the run of tabs.
-            if current.as_ref() != Some(&project) {
-                current = Some(project.clone());
-                let members = self.tabs.iter().filter(|t| t.id.group() == project).count();
-                let project_for_click = project.clone();
-
-                rows.push(
-                    div()
-                        .id(SharedString::from(format!("group-{project}")))
-                        .debug_selector(move || format!("group-{serial}"))
-                        .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .ml_2()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .bg(theme::tint(color, 0.22))
-                        .hover(|s| s.bg(theme::tint(color, 0.34)))
-                        .child(div().size(px(6.0)).rounded_full().bg(color))
-                        .child(div().text_xs().text_color(color).child(project.clone()))
-                        .when(collapsed, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color)
-                                    .child(format!("{members}")),
-                            )
-                        })
-                        .on_click(cx.listener(move |state, _, _, cx| {
-                            toggle_collapsed(&mut state.collapsed_groups, &project_for_click);
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
-            }
-
-            // A folded group still shows whichever tab you are looking at.
-            if collapsed && !self.visible(tab) {
-                continue;
-            }
-
             if reveal && is_active && self.wanted.is_none() {
                 self.tab_scroll.scroll_to_item(rows.len());
             }
@@ -127,13 +73,11 @@ impl Workspace {
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    // The group colour rides along the top edge, so a tab is
-                    // readable as "part of that group" at a glance.
                     .border_t_2()
                     .border_color(if is_active {
-                        color
+                        theme::accent()
                     } else {
-                        theme::tint(color, 0.35)
+                        theme::tint(theme::accent(), 0.)
                     })
                     .when(is_active, |s| s.bg(theme::bg()))
                     .when(!is_active, |s| s.hover(|s| s.bg(theme::hover())))
@@ -156,8 +100,20 @@ impl Workspace {
                             } else {
                                 theme::dim()
                             })
+                            .max_w(px(180.))
+                            .truncate()
                             .child(tab.id.name()),
                     )
+                    .when_some(hint, |el, hint| {
+                        el.child(
+                            div()
+                                .max_w(px(130.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme::dim())
+                                .child(hint),
+                        )
+                    })
                     .child(
                         div()
                             .id(tab.id.element_id("close"))
@@ -304,10 +260,7 @@ impl Workspace {
                                     })),
                             )
                             .hover(|s| s.bg(theme::hover()))
-                            .on_click(cx.listener(|state, _, _, cx| {
-                                state.sidebar_visible = !state.sidebar_visible;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx))),
                     ),
             )
             .child(
