@@ -282,7 +282,7 @@ impl Workspace {
                         .child(div().text_color(theme::dim()).child(if connecting {
                             "正在连接…"
                         } else {
-                            "选择虚拟机或连接远程桌面"
+                            "从左侧选择连接，或快速打开桌面"
                         }))
                         .when(!connecting, |el| {
                             el.child(
@@ -291,51 +291,66 @@ impl Workspace {
                                     .gap_2()
                                     .mt_2()
                                     .items_center()
+                                    .flex_wrap()
+                                    .justify_center()
                                     .child(
-                                        div()
-                                            .id("start-rdp")
+                                        super::remotes::button("start-search", "快速跳转", false)
+                                            .flex()
+                                            .gap_2()
                                             .px_3()
                                             .py_2()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(theme::selected())
                                             .text_sm()
-                                            .text_color(theme::accent())
-                                            .hover(|el| el.text_color(theme::text()))
-                                            .child(format!(
-                                                "＋ 连接 Windows  {}",
-                                                self.bindings.label(Shortcut::New)
-                                            ))
+                                            .bg(theme::selected())
+                                            .child(self.bindings.label(Shortcut::Palette))
+                                            .on_click(
+                                                cx.listener(|s, _, w, cx| s.open_palette(w, cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        super::remotes::button(
+                                            "start-incus",
+                                            "管理 Incus 远端",
+                                            false,
+                                        )
+                                        .px_3()
+                                        .py_2()
+                                        .text_sm()
+                                        .bg(theme::panel())
+                                        .text_color(theme::text())
+                                        .on_click(cx.listener(|s, _, w, cx| s.open_remotes(w, cx))),
+                                    )
+                                    .child(
+                                        super::remotes::button("start-rdp", "新建 RDP", false)
+                                            .flex()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_2()
+                                            .text_sm()
+                                            .bg(theme::panel())
+                                            .text_color(theme::text())
+                                            .when(
+                                                self.nav.source != crate::navigation::Source::Vnc,
+                                                |el| el.child(self.bindings.label(Shortcut::New)),
+                                            )
                                             .on_click(cx.listener(|s, _, w, cx| {
                                                 s.open_rdp(None, None, w, cx)
                                             })),
                                     )
                                     .child(
-                                        super::remotes::button("start-vnc", "＋ 连接 VNC", false)
-                                            .py_2()
-                                            .text_sm()
-                                            .bg(theme::panel())
-                                            .on_click(
-                                                cx.listener(|s, _, w, cx| s.open_vnc(None, w, cx)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("start-search")
+                                        super::remotes::button("start-vnc", "新建 VNC", false)
+                                            .flex()
+                                            .gap_2()
                                             .px_3()
                                             .py_2()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(theme::panel())
                                             .text_sm()
+                                            .bg(theme::panel())
                                             .text_color(theme::text())
-                                            .hover(|el| el.text_color(theme::accent()))
-                                            .child(format!(
-                                                "快速跳转  {}",
-                                                self.bindings.label(Shortcut::Palette)
-                                            ))
+                                            .when(
+                                                self.nav.source == crate::navigation::Source::Vnc,
+                                                |el| el.child(self.bindings.label(Shortcut::New)),
+                                            )
                                             .on_click(
-                                                cx.listener(|s, _, w, cx| s.open_palette(w, cx)),
+                                                cx.listener(|s, _, w, cx| s.open_vnc(None, w, cx)),
                                             ),
                                     ),
                             )

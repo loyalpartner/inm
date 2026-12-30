@@ -1,7 +1,5 @@
 //! Direct Windows Remote Desktop targets are independent of Incus remotes.
-mod activity;
 use crate::profiles::{self, Target};
-pub use activity::{Activity, Change};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -85,8 +83,6 @@ impl Profile {
 #[derive(Clone, Default)]
 pub struct RdpProvider {
     pub items: Vec<Profile>,
-    pub activity: Activity,
-    pub collapsed: std::collections::HashSet<String>,
     pub error: Option<String>,
     path: Option<PathBuf>,
 }
@@ -111,10 +107,6 @@ impl profiles::SavedProfile for Profile {
     }
 }
 
-fn read(path: &Path) -> Result<Vec<Profile>, String> {
-    profiles::read(path)
-}
-
 impl RdpProvider {
     pub fn profiles_path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -130,7 +122,7 @@ impl RdpProvider {
                 ..Default::default()
             };
         };
-        let items = match read(&path) {
+        let items = match profiles::read(&path) {
             Ok(items) => items,
             Err(error) => {
                 return Self {
@@ -139,24 +131,16 @@ impl RdpProvider {
                 };
             }
         };
-        let (activity, error) = match Activity::load(&path, &items) {
-            Ok(data) => (data, None),
-            Err(error) => (Activity::default(), Some(error)),
-        };
         Self {
             path: Some(path),
             items,
-            activity,
-            error,
-            ..Default::default()
+            error: None,
         }
     }
 
     pub fn update(&mut self, profile: Profile, remove: bool) -> Result<(), String> {
         let path = self.path.as_deref().ok_or("RDP 配置不可用，仍可直接连接")?;
         let items = profiles::update(path, &self.items, profile, remove)?;
-        self.collapsed
-            .retain(|group| items.iter().any(|item| &item.group == group));
         self.items = items;
         Ok(())
     }

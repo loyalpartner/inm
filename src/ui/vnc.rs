@@ -1,16 +1,12 @@
-use super::{
-    direct::{DialogMode, DirectDialog, Protocol},
-    remotes::button,
+use super::direct::{DialogMode, DirectDialog, Protocol};
+use crate::{
+    Overlay, Resource, Workspace, navigation::Key, profiles::Action, vnc::Profile, vnc_session,
 };
-use crate::{Overlay, Resource, Workspace, profiles::Action, theme, vnc::Profile, vnc_session};
-use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, relative,
-};
+use gpui::{Context, Window};
 use std::sync::Arc;
 
 impl Workspace {
-    fn vnc_tab(&self, id: uuid::Uuid) -> Option<&crate::ConsoleTab> {
+    pub(super) fn vnc_tab(&self, id: uuid::Uuid) -> Option<&crate::ConsoleTab> {
         self.tabs
             .iter()
             .find(|t| matches!(&t.id, Resource::Vnc(p) if p.id == id))
@@ -27,7 +23,7 @@ impl Workspace {
         self.open_vnc(Some(p), w, cx);
     }
 
-    pub(super) fn open_vnc(
+    pub(crate) fn open_vnc(
         &mut self,
         profile: Option<&Profile>,
         w: &mut Window,
@@ -101,7 +97,18 @@ impl Workspace {
                         return;
                     }
                 };
+                let previous = s.vnc.items.iter().find(|p| p.id == profile.id);
+                let added = previous.is_none() && action != Action::Delete;
+                let forget = action == Action::Delete
+                    || previous.is_some_and(|p| p.address != profile.address);
                 s.vnc = provider;
+                s.profile_changed(
+                    Key::Vnc { vnc: profile.id },
+                    &profile.group,
+                    added,
+                    forget,
+                    cx,
+                );
                 if action == Action::SaveConnect {
                     return s.start_vnc(profile, w, cx);
                 }
@@ -145,111 +152,6 @@ impl Workspace {
         self.attach_or_replace_console(serial, Resource::Vnc(Arc::new(profile)), handle, retry);
         self.log_session(serial, "开始连接");
         self.watch_frames(serial, frames, cx);
-    }
-
-    pub(super) fn render_vnc_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let needle = self.filter.to_lowercase();
-        let mut rows = div()
-            .id("vnc-profiles")
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .overflow_y_scroll();
-        let mut last = None;
-        for profile in self.vnc.items.iter().filter(|p| p.matches(&needle)) {
-            if !profile.group.is_empty() && last != Some(&profile.group) {
-                rows = rows.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(theme::dim())
-                        .child(profile.group.clone()),
-                );
-            }
-            last = Some(&profile.group);
-            let tab = self.vnc_tab(profile.id);
-            let selected = tab.is_some_and(|t| self.active.as_ref() == Some(&t.id));
-            let prefix = match tab {
-                Some(t) if t.disconnected.is_some() => "○  ",
-                Some(_) => "●  ",
-                None => "",
-            };
-            let open = profile.clone();
-            let edit = profile.clone();
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .pl_3()
-                    .pr_1()
-                    .py_1()
-                    .when(selected, |el| el.bg(theme::selected()))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("vnc-{}", profile.id)))
-                            .flex_1()
-                            .min_w_0()
-                            .pr_1()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(theme::text())
-                            .hover(|el| el.text_color(theme::accent()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .child(format!("{prefix}{}", profile.title())),
-                            )
-                            .when(!profile.name.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme::dim())
-                                        .child(profile.address.clone()),
-                                )
-                            })
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.open_vnc_profile(&open, w, cx)),
-                            ),
-                    )
-                    .child(
-                        button(format!("vnc-edit-{}", profile.id), "编辑", false).on_click(
-                            cx.listener(move |s, _, w, cx| s.open_vnc(Some(&edit), w, cx)),
-                        ),
-                    ),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .max_h(relative(0.3))
-            .border_t_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .pl_3()
-                    .pr_1()
-                    .py_2()
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child("VNC · 远程桌面")
-                    .child(
-                        button("vnc-add", "＋ 连接", false)
-                            .on_click(cx.listener(|s, _, w, cx| s.open_vnc(None, w, cx))),
-                    ),
-            )
-            .when_some(self.vnc.error.clone(), |el, e| {
-                el.child(div().px_3().text_xs().text_color(theme::danger()).child(e))
-            })
-            .child(rows)
     }
 }
 

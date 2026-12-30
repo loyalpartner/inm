@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(super) struct Group {
     pub remote: SharedString,
     pub project: SharedString,
-    pub vms: Vec<Vm>,
+    pub vms: Vec<(Vm, Option<crate::navigation::Key>)>,
 }
 
 type Snapshot = Result<(Arc<Remote>, Vec<Vm>), String>;
@@ -216,14 +216,17 @@ impl Workspace {
         let needle = self.filter.to_lowercase();
         let mut groups: Vec<Group> = vec![];
         for (remote, vm) in self.matching_vms(&needle) {
+            let key = self.vm_key(remote, &vm.id);
+            if !self.nav.visible(key.as_ref()) {
+                continue;
+            }
+            let row = (vm.clone(), key);
             match groups.last_mut() {
-                Some(g) if &g.remote == remote && g.project == vm.id.project => {
-                    g.vms.push(vm.clone())
-                }
+                Some(g) if &g.remote == remote && g.project == vm.id.project => g.vms.push(row),
                 _ => groups.push(Group {
                     remote: remote.clone(),
                     project: vm.id.project.clone(),
-                    vms: vec![vm.clone()],
+                    vms: vec![row],
                 }),
             }
         }

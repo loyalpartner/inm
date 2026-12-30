@@ -14,6 +14,7 @@ mod fullscreen;
 mod monitors;
 mod overlays;
 mod rdp;
+mod sidebar;
 mod tools;
 mod vnc;
 pub(crate) use tools::Tools;
@@ -21,7 +22,6 @@ mod remotes;
 pub(crate) use direct::DirectDialog;
 pub(crate) use fullscreen::{Fullscreen, FullscreenMenu};
 pub(crate) use monitors::MonitorView;
-pub(crate) use rdp::RdpSection;
 pub(crate) use remotes::RemoteManager;
 
 use gpui::{IntoElement, SharedString, Styled, div, px};

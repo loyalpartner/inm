@@ -6,6 +6,7 @@ mod incus;
 mod incus_remote;
 mod input_source;
 mod inventory;
+mod navigation;
 mod profiles;
 mod provider;
 mod rdp;
@@ -302,7 +303,11 @@ enum Overlay {
     /// Quick-open palette (⌘P).
     Palette(Palette),
     /// The sidebar header's remote list.
-    RemoteSwitcher,
+    RemoteSwitcher(gpui::Pixels),
+    ProfileMenu {
+        target: Resource,
+        at: gpui::Point<gpui::Pixels>,
+    },
     Tools(Box<ui::Tools>),
     Fullscreen(ui::FullscreenMenu),
     Remotes(Box<ui::RemoteManager>),
@@ -393,8 +398,7 @@ struct Workspace {
     inventory: inventory::Inventory,
     vnc: vnc::VncProvider,
     rdp: rdp::RdpProvider,
-    rdp_section: ui::RdpSection,
-    rdp_activity_write: Option<gpui::Task<()>>,
+    nav: navigation::Navigation,
     next_session: u64,
     wanted: Option<u64>,
     /// Open console tabs, in tab-bar order.
@@ -506,8 +510,7 @@ impl Workspace {
             active: None,
             vnc: Default::default(),
             rdp: Default::default(),
-            rdp_section: Default::default(),
-            rdp_activity_write: None,
+            nav: Default::default(),
             connecting: Vec::new(),
             filter: String::new(),
             messages: Vec::new(),
@@ -842,7 +845,9 @@ impl Workspace {
             Overlay::None => false,
             // Menus dismiss without disturbing focus; dialogs took it, so
             // they hand it back to the console.
-            Overlay::ContextMenu { .. } | Overlay::RemoteSwitcher => true,
+            Overlay::ContextMenu { .. }
+            | Overlay::ProfileMenu { .. }
+            | Overlay::RemoteSwitcher(_) => true,
             Overlay::Fullscreen(_) => {
                 self.fullscreen.hide();
                 true
@@ -925,6 +930,7 @@ impl Workspace {
         if !self.incus.changing.insert(target_key.clone()) {
             return;
         }
+        let bookmark = self.vm_key(&target_key.0, &id);
         cx.spawn_in(window, async move |this, cx| {
             let (target, name) = (id.clone(), new_name.clone());
             let result = crate::session::runtime()
@@ -932,6 +938,11 @@ impl Workspace {
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             this.update_in(cx, |state, window, cx| {
+                if result.is_ok()
+                    && let Some(key) = bookmark
+                {
+                    state.record_activity(navigation::Change::RenameVm(key, new_name), cx);
+                }
                 state.finish_vm_action(target_key, epoch, result, window, cx);
             })
             .ok();
@@ -1269,11 +1280,16 @@ impl Workspace {
                             tab.monitor = tab.default_monitor();
                         }
                         let tab = &mut state.tabs[index];
-                        if tab.frame.is_none() {
+                        let first = !std::mem::replace(&mut tab.received_frame, true);
+                        let visit = first.then(|| tab.id.clone());
+                        if first {
                             state.history.log(serial, &tab.id, "已收到首帧");
                         }
                         tab.frames.delivered();
                         let previous = tab.frame.replace(image);
+                        if let Some(id) = visit {
+                            state.record_console_frame(id, cx);
+                        }
                         // Each frame is a distinct RenderImage, so its
                         // atlas entry must be released explicitly or the
                         // sprite atlas grows without bound — but not
@@ -1769,6 +1785,9 @@ impl Workspace {
                 cx.notify();
             }
             Shortcut::Palette | Shortcut::Search => self.open_palette(window, cx),
+            Shortcut::New if self.nav.source == navigation::Source::Vnc => {
+                self.open_vnc(None, window, cx)
+            }
             Shortcut::New => self.open_rdp(None, None, window, cx),
         }
         true
@@ -1838,13 +1857,11 @@ impl Workspace {
         // when a large Incus inventory fills all twelve quick-open slots.
         matches.sort_by_cached_key(|row| {
             let exact = !needle.is_empty() && row.id.name().to_lowercase() == needle;
-            let (favorite, recent) = match &row.id {
-                Resource::Rdp(p) => (
-                    self.rdp.activity.favorites.contains(&p.id),
-                    self.rdp.activity.recent_index(p.id),
-                ),
-                _ => (false, None),
-            };
+            let key = self.nav_key(&row.id);
+            let favorite = key
+                .as_ref()
+                .is_some_and(|k| self.nav.activity.favorites.contains(k));
+            let recent = key.as_ref().and_then(|k| self.nav.activity.recent_index(k));
             (
                 !row.available(),
                 !exact,
@@ -1858,10 +1875,13 @@ impl Workspace {
 
     fn open_choice(&mut self, row: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         self.close_palette(window, cx);
-        match &row.id {
+        self.open_resource(&row.id, window, cx);
+    }
+    fn open_resource(&mut self, id: &Resource, window: &mut Window, cx: &mut Context<Self>) {
+        match id {
             Resource::Vnc(profile) => self.open_vnc_profile(profile, window, cx),
             Resource::Rdp(profile) => self.open_profile(profile, window, cx),
-            Resource::Incus { .. } => self.open_vm_row(&row.id, window, cx),
+            Resource::Incus { .. } => self.open_vm_row(id, window, cx),
         }
     }
 
@@ -2029,14 +2049,13 @@ impl Render for Workspace {
                 el.child(self.render_palette(cx))
             })
             .children(self.render_context_menu(window, cx))
+            .children(self.render_profile_menu(window, cx))
             .children(self.render_details(cx))
             .children(self.render_rename(cx))
             .children(self.render_remotes(cx))
             .children(self.render_direct(cx))
             .children(self.render_tools(cx))
-            .when(matches!(self.overlay, Overlay::RemoteSwitcher), |el| {
-                el.child(self.render_remote_switcher(cx))
-            })
+            .children(self.render_remote_switcher(window, cx))
     }
 }
 
@@ -2072,6 +2091,7 @@ fn main() {
                     );
                     state.rdp = rdp::RdpProvider::load();
                     state.vnc = vnc::VncProvider::open(profiles::config_path("vnc.json"));
+                    state.load_navigation();
                     state.load_bindings();
                     state.restore_workspace(remotes_loaded);
                     cx.on_app_quit(|s, _| {

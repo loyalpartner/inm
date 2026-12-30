@@ -230,6 +230,20 @@ impl Workspace {
                     }
                     fallback
                 });
+                if matches!(
+                    change.action,
+                    Action::Rename | Action::Remove | Action::Address
+                ) && let Some(endpoint) = state.endpoint(&change.name)
+                {
+                    state.record_activity(
+                        crate::navigation::Change::RenameRemote {
+                            old: change.name.clone(),
+                            endpoint,
+                            new: (change.action == Action::Rename).then(|| change.value.clone()),
+                        },
+                        cx,
+                    );
+                }
                 if change.action == Action::Rename {
                     state.rekey_remote(&change.name, Some(&change.value));
                     if let Some(r) = state

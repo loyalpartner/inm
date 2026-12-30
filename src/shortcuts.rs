@@ -28,9 +28,9 @@ pub(crate) enum Action {
 use Action::*;
 
 pub(crate) const ACTIONS: [(Action, &str, &str); 11] = [
-    (New, "新建 RDP 连接", "cmd-n"),
+    (New, "新建远程桌面连接", "cmd-n"),
     (Palette, "快速跳转", "cmd-p"),
-    (Search, "搜索实例", "cmd-f"),
+    (Search, "搜索连接", "cmd-f"),
     (Refresh, "刷新远端", "cmd-r"),
     (Sidebar, "侧栏 / 全屏工具栏", "cmd-b"),
     (Split, "分屏 / 合并", "cmd-d"),

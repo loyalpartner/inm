@@ -17,6 +17,15 @@ switching back is instant.
 
 ## Features
 
+- **Connection sidebar** — **全部** shows Incus, RDP and VNC in one scrolling
+  list. **Incus**, **RDP** and **VNC** each use the full sidebar. Switching sources
+  keeps your search, filters and open sessions. Use `⌘F` to search within
+  the current view, or `⌘P` to search across all three sources.
+- **Favorites and recents** — click **☆** on an instance or a saved
+  RDP or VNC connection. Toggle **收藏** or **最近** to filter the list. History keeps
+  the last ten distinct targets across all three sources that delivered a frame.
+  Temporary RDP or VNC connections and failed attempts are excluded. **清空** clears
+  the selected source's history after confirmation. In **全部** it clears all three.
 - **Project tree** — every VM across every Incus project, live status, search
   (`⌘F`). The active list follows the daemon's own event stream, so a machine
   someone else creates, starts or stops shows up as it happens rather than on
@@ -45,7 +54,7 @@ switching back is instant.
   grouped by server and project. The current server has live events, while
   the others refresh every minute or on `⌘R`. Selecting one server returns
   to single-server mode. The CLI default stays unchanged.
-- **Quick open** — `⌘P` searches the visible inventory and saved RDP and VNC connections.
+- **Quick open** — `⌘P` prioritizes favorites and recent connections.
 - **RDP from Incus** — right-click a running VM and select **通过 RDP 连接…**.
   inm fills in a single usable address or lets you choose a NIC. If the agent
   reports no usable address, enter a hostname or IP manually. Your computer
@@ -93,7 +102,7 @@ switching back is instant.
 
 ## VNC
 
-Choose **VNC · 远程桌面 → ＋ 连接** in the sidebar. Enter a hostname or IP
+Choose **VNC → ＋ 连接** or press `⌘N` in the **VNC** tab. Enter a hostname or IP
 address, optionally followed by a TCP port, for example `host:5901` or
 `[::1]:5901`. The default port is 5900. You can also right-click a running
 Incus VM and choose **通过 VNC 连接…** to prefill its address. The guest
@@ -125,7 +134,7 @@ must run a VNC server reachable from your computer.
 
 ## Windows Remote Desktop
 
-Choose **RDP · 远程桌面 → ＋ 连接** or press `⌘N`. Enter the machine name or
+Choose **RDP → ＋ 连接** or press `⌘N` outside the **VNC** tab. Enter the machine name or
 IP address, Windows account and password. A port is optional (default 3389).
 Examples include `desktop.example.test`, `192.0.2.10:3390` and `[2001:db8::1]:3389`.
 Accounts can include a domain, e.g. `DEV\alice`. The client connects directly
@@ -133,17 +142,12 @@ to the Windows host over the network. No Incus server or CLI is needed for RDP.
 
 - **连接** opens a temporary connection. **保存** stores the address, account,
   optional label and group. **保存并连接** does both.
-- Click **☆** beside a saved desktop to add it to **收藏**. **最近** lists
-  the last ten distinct saved profiles that delivered a desktop frame.
-  Temporary connections and failed logins stay out of this list. **清空**
-  clears recent entries after confirmation and keeps favorites and open tabs.
-  Quick open (`⌘P`) prioritizes favorites and recently used desktops.
 - On macOS, check **保存配置时将密码存入 macOS 钥匙串** and save to remember
   the password. Leave the password field empty next time to use the saved
   credential. Uncheck the option and save to forget it. A different host,
   port or account requires a new password. The JSON file contains only a
   reference to the credential. Temporary connections never store passwords.
-- Edit a saved profile with **编辑**. Changes take effect on the next connection.
+- Right-click a saved profile or click **•••**, then choose **编辑连接…**. Changes take effect on the next connection.
   Removing a profile leaves its open tab intact.
 - **声音 → 在本机播放** requests Windows audio on your local output device.
   Playback defaults to **静音**. The client does not request microphone input.
@@ -220,7 +224,10 @@ to the Windows host over the network. No Incus server or CLI is needed for RDP.
 Profiles live in `$XDG_CONFIG_HOME/inm/rdp.json` when that variable is an
 absolute path. Otherwise the defaults are `~/Library/Application Support/inm/rdp.json`
 on macOS and `~/.config/inm/rdp.json` on Linux. The adjacent
-`rdp-activity.json` stores only profile IDs for favorites and recent connections.
+`navigation.json` stores favorites and recents as RDP or VNC profile IDs or Incus
+remote, project and VM names with a digest of the remote address. Until the
+first change, the sidebar reads the legacy `rdp-activity.json` if present.
+The old file is left intact. Subsequent edits in older versions are separate.
 `workspace.json` in the same directory stores the layout, saved RDP and VNC profile IDs
 and Incus remote, project and VM names with a digest of the remote address.
 It contains no passwords, screen contents or clipboard data.

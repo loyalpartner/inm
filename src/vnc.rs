@@ -29,6 +29,10 @@ impl Profile {
         })
     }
 
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.id == other.id && self.address == other.address
+    }
+
     pub fn title(&self) -> &str {
         if self.name.is_empty() {
             &self.address

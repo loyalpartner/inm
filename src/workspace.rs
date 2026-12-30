@@ -104,7 +104,7 @@ impl Workspace {
         }
     }
 
-    fn endpoint(&self, remote: &str) -> Option<[u8; 32]> {
+    pub(crate) fn endpoint(&self, remote: &str) -> Option<[u8; 32]> {
         let entry = self.incus.remotes.iter().find(|r| r.name == remote)?;
         Some(Sha256::digest(entry.address.as_bytes()).into())
     }
