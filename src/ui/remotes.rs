@@ -13,6 +13,7 @@ use gpui::{
 #[derive(Default)]
 pub(crate) struct RemoteManager {
     form: Option<Change>,
+    pending: Vec<crate::lan::Incus>,
     editing_name: bool,
     busy: bool,
     error: Option<String>,
@@ -25,8 +26,11 @@ pub(super) fn button(
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
-    let primary =
-        id == "add-remote" || id == "remote-save" || id == "rdp-connect" || id == "vnc-connect";
+    let primary = id == "add-remote"
+        || id == "remote-save"
+        || matches!(id.as_ref(), "lan-confirm" | "lan-apply" | "lan-browse")
+        || id == "rdp-connect"
+        || id == "vnc-connect";
     div()
         .debug_selector(|| id.to_string())
         .id(id)
@@ -62,6 +66,23 @@ pub(super) fn button(
         .child(label)
 }
 
+fn pending_dir() -> Option<std::path::PathBuf> {
+    crate::profiles::config_path(crate::lan::PENDING)?
+        .parent()
+        .map(std::path::Path::to_owned)
+}
+
+impl RemoteManager {
+    fn forget(&mut self, item: &crate::lan::Incus) {
+        if let Some(dir) = pending_dir() {
+            match crate::lan::remove_pending(&dir, item) {
+                Ok(()) => self.pending.retain(|p| p != item),
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+}
+
 impl Workspace {
     pub(crate) fn open_remotes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_input();
@@ -69,6 +90,12 @@ impl Workspace {
         match incus_remote::list_remotes() {
             Ok(entries) => self.replace_remotes(entries, window, cx),
             Err(e) => manager.error = Some(e),
+        }
+        if let Some(dir) = pending_dir() {
+            match crate::lan::pending(&dir) {
+                Ok(items) => manager.pending = items,
+                Err(e) => manager.error = Some(e),
+            }
         }
         self.overlay = Overlay::Remotes(Box::new(manager));
         window.focus(&self.remote_focus);
@@ -255,6 +282,11 @@ impl Workspace {
                     }
                     fallback
                 });
+                if change.action == Action::Add
+                    && let Some(item) = m.pending.iter().find(|p| p.name == change.name).cloned()
+                {
+                    m.forget(&item);
+                }
                 let address_changed = change.action == Action::Address
                     && state
                         .incus
@@ -295,6 +327,66 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    fn pending_row(
+        &self,
+        index: usize,
+        p: &crate::lan::Incus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let item = p.clone();
+        let remove = p.clone();
+        let conflict = self.incus.remotes.iter().any(|r| r.name == p.name);
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .child(
+                div().flex_1().min_w_0().child(p.name.clone()).child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .child(p.address.clone()),
+                ),
+            )
+            .child(div().text_xs().text_color(theme::dim()).child(if conflict {
+                "名称已占用"
+            } else {
+                "待授权"
+            }))
+            .when(!conflict, |el| {
+                el.child(
+                    button(format!("authorize-{index}"), "去授权", false).on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            if let Overlay::Remotes(m) = &mut s.overlay
+                                && !m.busy
+                                && m.pending.contains(&item)
+                            {
+                                m.form = Some(item.register());
+                                m.editing_name = false;
+                                m.error = None;
+                                m.notice = Some("请核对地址，必要时用新信任令牌替换地址。".into());
+                                cx.notify()
+                            }
+                        },
+                    )),
+                )
+            })
+            .child(
+                button(format!("discard-{index}"), "忽略", false).on_click(cx.listener(
+                    move |s, _, _, cx| {
+                        if let Overlay::Remotes(m) = &mut s.overlay
+                            && !m.busy
+                        {
+                            m.forget(&remove);
+                            cx.notify()
+                        }
+                    },
+                )),
+            )
     }
 
     pub(crate) fn render_remotes(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -489,14 +581,17 @@ impl Workspace {
                             )),
                         ),
                 )
-                .when(self.incus.remotes.is_empty(), |panel| {
-                    panel.child(
-                        div()
-                            .py_4()
-                            .text_color(theme::dim())
-                            .child("暂无可用的 Incus 远端"),
-                    )
-                })
+                .when(
+                    self.incus.remotes.is_empty() && m.pending.is_empty(),
+                    |panel| {
+                        panel.child(
+                            div()
+                                .py_4()
+                                .text_color(theme::dim())
+                                .child("暂无可用的 Incus 远端"),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .id("remote-rows")
@@ -504,6 +599,12 @@ impl Workspace {
                         .flex_col()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .children(
+                            m.pending
+                                .iter()
+                                .enumerate()
+                                .map(|(index, p)| self.pending_row(index, p, cx)),
+                        )
                         .children(self.incus.remotes.iter().map(|entry| {
                             let active = self.incus.current_remote == entry.name;
                             let name = entry.name.clone();

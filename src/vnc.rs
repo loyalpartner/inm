@@ -23,7 +23,7 @@ impl Profile {
         }
         Ok(Self {
             id: id.unwrap_or_else(Uuid::new_v4),
-            address: Target::parse(address, 5900)?.endpoint(),
+            address: Target::normalize(address, 5900)?,
             name: name.trim().into(),
             group: group.trim().into(),
         })

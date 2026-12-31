@@ -104,6 +104,50 @@ switching back is instant.
   characters instead of a composition candidate window; whatever input source
   you were using is restored when you switch away.
 
+## One desktop with multiple addresses
+
+For RDP or VNC, enter up to eight addresses for **the same computer** in
+**地址**, separated by commas. For example, enter `office-pc, 192.168.1.20, [fd00::20]:3390`.
+Each address may have its own port. The defaults are 3389 for RDP and 5900
+for VNC. In an Incus guest's connection dialog, **全部地址 · 自动选择** fills
+in the addresses reported by the guest.
+
+On a new connection, inm tries the configured TCP endpoints concurrently and
+chooses the first one that connects within five seconds. This measures
+connection setup time. **连接诊断** shows the selected IP. VNC keeps that
+socket. IronRDP opens a fresh socket to the selected IP and checks the
+certificate against the selected host. A failed login ends that attempt.
+inm never cycles through passwords or tries a second login on another address.
+Changing the list clears the password and requires you to reconfirm any
+Keychain credentials. Existing single-address connections keep their usual
+timeouts.
+
+## Share connections on the LAN
+
+1. Open **设置 → 局域网同步** on both computers. Choose **分享本机配置**
+   on the source and **查找设备** on the receiver. Both devices need a
+   private IPv4 address on the same subnet and local network access.
+2. Select the temporary name shown by the source. Check that both computers
+   show the same pairing code. Close the panel immediately if they differ.
+   Confirm on both sides to send the connection list over TLS 1.3.
+3. Check the incoming addresses and accounts. Press **一键同步** to add the
+   missing entries. Existing connections stay in place. A matching name in
+   the same group, an overlapping VNC address, or an overlapping RDP address
+   with the same account counts as a conflict within its protocol.
+4. Open **设置 → 管理 Incus 远端** to authorize any new HTTPS remotes.
+   The pending list lives in `incus-pending.json`. Use a fresh trust token
+   if the Incus CLI needs one. Registered servers and their instances continue
+   to come from the local Incus configuration.
+
+Sharing is manual and one-way. The mDNS service `_inm-sync._tcp.local.`
+uses a temporary name. Closing the panel stops discovery or sharing. Each
+transfer is limited to one peer, two minutes, 512 entries and 1 MiB. Only
+saved RDP and VNC profiles and registered Incus HTTPS endpoints are shared.
+This includes RDP usernames, audio and display preferences, groups and names.
+Passwords, Keychain IDs, trust tokens, client keys, certificates, history and
+open sessions stay local. In case of an interrupted write, run the import
+again to pick up any remaining entries.
+
 ## VNC
 
 Choose **＋ → 新建 VNC 连接…** or press `⌘N` in the **VNC** tab. Enter a hostname or IP

@@ -139,18 +139,46 @@ fn client_options(
         .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
 }
 
+pub struct Route {
+    target: Target,
+    peer: Option<std::net::SocketAddr>,
+}
+
+pub async fn route(address: &str) -> Result<Route, String> {
+    let mut targets = Target::list(address, 3389)?;
+    if targets.len() == 1 {
+        return Ok(Route {
+            target: targets.remove(0),
+            peer: None,
+        });
+    }
+    // IronRDP opens its own socket. Pin the TCP route to the winning IP,
+    // retaining the configured hostname for TLS and CredSSP.
+    let (target, socket) = session::runtime()
+        .spawn(Target::dial(targets))
+        .await
+        .map_err(|_| "地址选择已中断")?
+        .map_err(|e| e.to_string())?;
+    let peer = socket.peer_addr().map_err(|e| e.to_string())?;
+    Ok(Route {
+        target,
+        peer: Some(peer),
+    })
+}
+
 pub fn connect(
     profile: &Profile,
+    route: Route,
     mut password: Zeroizing<String>,
     initial: Desktop,
 ) -> Result<Connection, String> {
-    let target = Target::parse(&profile.address, 3389)?;
+    let Route { target, peer } = route;
     let initial = if profile.dual_monitor {
         DUAL_DESKTOP
     } else {
         initial
     };
-    let endpoint_address = target.endpoint();
+    let endpoint_address = peer.map_or_else(|| target.endpoint(), |p| p.to_string());
     let (requests, notices) = mpsc::unbounded();
     let events = requests.clone();
     let (resize, sizes) = tokio::sync::watch::channel(Some(Display::standard(initial)));
@@ -183,6 +211,11 @@ pub fn connect(
             }
             ok
         }));
+    if let Some(ip) = peer {
+        let _ = handle.peer.set(ip);
+        builder = builder
+            .with_initial_tcp_destination(Destination::from_parts(ip.ip().to_string(), ip.port()));
+    }
     builder = match profile.username.split_once('\\') {
         Some((domain, user)) => builder.with_domain(domain).with_username(user),
         None => builder.with_username(&profile.username),
@@ -625,13 +658,52 @@ mod tests {
             "",
         )
         .unwrap();
-        let conn = connect(&profile, Zeroizing::new("fixture".to_owned()), (1280, 800)).unwrap();
+        let conn = connect(
+            &profile,
+            route(&profile.address).await.unwrap(),
+            Zeroizing::new("fixture".to_owned()),
+            (1280, 800),
+        )
+        .unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let request = read_tpkt(&mut peer).await;
         let protocols = u32::from_le_bytes(request[request.len() - 4..].try_into().unwrap());
         assert_eq!(protocols & 1, 0, "legacy TLS login advertised");
         assert_ne!(protocols & 2, 0, "CredSSP missing");
         (conn, peer)
+    }
+
+    #[tokio::test]
+    async fn multiple_addresses_send_no_login_on_the_probe_and_pin_the_selected_route() {
+        timeout(Duration::from_secs(5), async {
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!(
+                "{},{}",
+                down.local_addr().unwrap(),
+                up.local_addr().unwrap()
+            );
+            drop(down);
+            let profile = Profile::new(None, &address, "TEST\\fixture", "", "").unwrap();
+            let selected = route(&profile.address).await.unwrap();
+            assert_eq!(selected.peer, Some(up.local_addr().unwrap()));
+            let (mut probe, _) = up.accept().await.unwrap();
+            assert_eq!(probe.read(&mut [0; 1]).await.unwrap(), 0);
+            let conn = connect(
+                &profile,
+                selected,
+                Zeroizing::new("fixture".into()),
+                (1280, 800),
+            )
+            .unwrap();
+            let (mut session, _) = up.accept().await.unwrap();
+            let request = read_tpkt(&mut session).await;
+            assert!(!request.is_empty());
+            assert_eq!(conn.handle.peer.get(), Some(&up.local_addr().unwrap()));
+            conn.handle.stop();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

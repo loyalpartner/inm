@@ -98,7 +98,12 @@ impl Workspace {
         // The macOS keychain may prompt for access. Keep the UI responsive.
         let task = cx.background_executor().spawn(async move {
             let prepared = request.run(&mut provider)?;
-            Ok::<_, String>((prepared, provider))
+            let route = if action.connects() {
+                Some(rdp_session::route(&prepared.profile.address).await)
+            } else {
+                None
+            };
+            Ok::<_, String>((prepared, provider, route))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -107,7 +112,7 @@ impl Workspace {
                     return;
                 };
                 cx.notify();
-                let (prepared, provider) = match result {
+                let (prepared, provider, route) = match result {
                     Ok(data) => data,
                     Err(error) => {
                         form.focus_password();
@@ -129,8 +134,8 @@ impl Workspace {
                 if let Some(warning) = prepared.warning {
                     s.report_error(warning)
                 }
-                if action.connects() {
-                    s.start_rdp(prepared.profile, prepared.password, w, cx);
+                if let Some(route) = route {
+                    s.start_rdp(prepared.profile, prepared.password, route, w, cx);
                 } else {
                     if let Some(tab) = s.profile_tab(id).filter(|t| t.restored) {
                         if action == Action::Delete {
@@ -154,6 +159,7 @@ impl Workspace {
         &mut self,
         profile: Profile,
         password: Zeroizing<String>,
+        route: Result<rdp_session::Route, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -187,7 +193,9 @@ impl Workspace {
             .get()
             .and_then(|layout| rdp_session::desktop(layout.bounds.size))
             .unwrap_or((1280, 800));
-        let connection = match rdp_session::connect(&profile, password, initial) {
+        let connection = match route
+            .and_then(|route| rdp_session::connect(&profile, route, password, initial))
+        {
             Ok(c) => c,
             Err(e) => {
                 self.open_rdp(Some(&profile), Some(e), window, cx);

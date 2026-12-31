@@ -11,6 +11,7 @@ gpui = "0.2.2"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+if-addrs = "0.15"
 image = "0.25.10"
 ironrdp-client = { version = "0.3.0", features = ["rustls", "clipboard", "rdpdr"] }
 ironrdp-cliprdr = "0.10.0"
@@ -23,8 +24,10 @@ ironrdp-propertyset = "0.1.1"
 ironrdp-rdpsnd = "0.12.0"
 ironrdp-rdpsnd-native = "0.10.0"
 ironrdp-tls = { version = "0.3.2", features = ["rustls"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 percent-encoding = "2"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
@@ -51,6 +54,5 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 
 [dev-dependencies]
 ironrdp-svc = "0.11.0"
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 gpui = { version = "0.2.2", features = ["test-support"] }
 tokio = { version = "1.53.1", features = ["test-util"] }

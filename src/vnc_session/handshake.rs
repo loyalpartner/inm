@@ -24,7 +24,9 @@ pub(super) async fn connect(
     address: String,
     password: Zeroizing<String>,
 ) -> Result<(TcpStream, Desktop)> {
-    let mut socket = TcpStream::connect(address).await?;
+    use crate::profiles::Target;
+    let targets = Target::list(&address, 5900).map_err(Error::other)?;
+    let (_, mut socket) = Target::dial(targets).await?;
     socket.set_nodelay(true)?;
     let apple = authenticate(&mut socket, password).await?;
     socket.write_u8(1).await?; // shared desktop
