@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "inm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "core-foundation-sys",
  "des",
