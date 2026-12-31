@@ -10,8 +10,8 @@
 class Inm < Formula
   desc "Remote desktop client for VNC, Windows RDP and Incus SPICE"
   homepage "https://github.com/loyalpartner/inm"
-  url "https://github.com/loyalpartner/inm/archive/refs/tags/v0.6.0.tar.gz"
-  sha256 "f02ecfa184005f10621c94d93fed37340a5a5e5dd3c80f9a488fe2274c384af2"
+  url "https://github.com/loyalpartner/inm/archive/refs/tags/v0.7.0.tar.gz"
+  sha256 "b9e8ab3ce4451920437d1d7bf0e3dea179b1d433b9c3031b1e220fe775ed8dc5"
   license "MIT"
 
   depends_on "cmake" => :build
