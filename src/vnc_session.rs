@@ -32,8 +32,9 @@ pub fn connect(
     let (tx, rx) = mpsc::unbounded();
     let budget = handle.budget.clone();
     let failure = handle.failure.clone();
+    let peer = handle.peer.clone();
     session::runtime().spawn(async move {
-        if let Err(e) = run(address, password, input, budget, &tx).await {
+        if let Err(e) = run(address, password, input, budget, &tx, &peer).await {
             *failure.lock().unwrap() = Some(format!("VNC · {e}"));
         }
         // watch_frames reads the failure when the last sender drops.
@@ -48,6 +49,7 @@ async fn run(
     mut events: UnboundedReceiver<InputEvent>,
     budget: FrameBudget,
     frames: &Frames,
+    peer: &std::sync::OnceLock<std::net::SocketAddr>,
 ) -> Result<()> {
     let start = timeout(TIMEOUT, handshake::connect(address, password));
     tokio::pin!(start);
@@ -61,6 +63,9 @@ async fn run(
             }
         }
     };
+    if let Ok(addr) = socket.peer_addr() {
+        let _ = peer.set(addr);
+    }
     let (read, write) = socket.into_split();
     // One writer preserves message boundaries. Keeping both futures in this
     // task lets shutdown cancel a partial frame without restarting its read.

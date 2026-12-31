@@ -70,6 +70,12 @@ struct GuestAddresses {
     edited: bool,
 }
 
+impl GuestAddresses {
+    fn can_select_all(&self) -> bool {
+        (2..=crate::profiles::Target::LIMIT).contains(&self.choices.len())
+    }
+}
+
 impl DirectDialog {
     pub(super) fn new(protocol: Protocol) -> Self {
         Self {
@@ -177,9 +183,32 @@ impl DirectDialog {
         else {
             return;
         };
-        if *ip != self.address {
-            self.address = ip.clone();
+        self.use_guest_address(ip.clone());
+    }
+
+    fn choose_all(&mut self, token: Uuid) {
+        if self.busy() {
+            return;
+        }
+        let Some(guest) = self.guest.as_ref().filter(|g| g.token == token) else {
+            return;
+        };
+        if !guest.can_select_all() {
+            return;
+        }
+        let addresses = guest
+            .choices
+            .iter()
+            .map(|(_, ip)| ip.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.use_guest_address(addresses);
+    }
+
+    fn use_guest_address(&mut self, address: String) {
+        if self.address != address {
             self.clear_login();
+            self.address = address;
         }
         self.error = None;
         self.field = self.fields()[1];
@@ -429,7 +458,24 @@ impl Workspace {
                     .flex_shrink_0()
                     .gap_1()
                     .text_xs()
-                    .child(div().text_color(theme::dim()).child(guest.hint))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().text_color(theme::dim()).child(guest.hint))
+                            .when(guest.can_select_all(), |el| {
+                                el.child(
+                                    button("guest-all", "全部地址 · 自动选择", false).on_click(
+                                        cx.listener(move |s, _, _, cx| {
+                                            if let Overlay::Direct(form) = &mut s.overlay {
+                                                form.choose_all(token);
+                                                cx.notify()
+                                            }
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .id("guest-addresses")
@@ -577,6 +623,17 @@ impl Workspace {
                                 })),
                         ),
                 );
+                if field == Field::Address
+                    && (form.field == field || form.address.contains([',', '，']))
+                {
+                    panel = panel.child(
+                        div()
+                            .pl(px(54.))
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child("同一台电脑的多个地址用逗号分隔，自动选最先连通的地址。"),
+                    );
+                }
             }
         }
         if !vnc && !form.deleting {
@@ -730,7 +787,11 @@ impl Workspace {
         }
         if form.busy() {
             actions = div()
-                .child("正在处理连接配置…")
+                .child(if form.address.contains([',', '，']) {
+                    "正在处理配置，连接时自动选择最快地址…"
+                } else {
+                    "正在处理连接配置…"
+                })
                 .text_xs()
                 .text_color(theme::dim())
         }
@@ -961,6 +1022,16 @@ mod address_tests {
         form.select_address(token, 1);
         assert!(form.password.is_empty() && !form.remember);
         assert_eq!(form.rdp_profile().unwrap().address, "[2001:db8::1]:3389");
+        form.password.push_str("old");
+        form.remember = true;
+        form.choose_all(token);
+        assert!(form.password.is_empty() && !form.remember);
+        assert!(
+            form.rdp_profile()
+                .unwrap()
+                .address
+                .ends_with(", [2001:db8::1]:3389")
+        );
     }
 
     #[gpui::test]

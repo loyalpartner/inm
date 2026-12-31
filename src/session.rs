@@ -167,6 +167,7 @@ impl FrameBudget {
 }
 
 pub struct ConsoleHandle {
+    pub(crate) peer: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
     pub audio: crate::audio::Monitor,
     pub(crate) input: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     pub(crate) budget: FrameBudget,
@@ -183,6 +184,7 @@ impl ConsoleHandle {
             Self {
                 input,
                 audio: Default::default(),
+                peer: Arc::default(),
                 budget: FrameBudget::new(),
                 mouse_mode: Arc::new(AtomicI32::new(MOUSE_MODE_CLIENT)),
                 _proxy: None,

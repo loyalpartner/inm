@@ -211,6 +211,14 @@ impl Workspace {
                 _ => None,
             };
             body = body
+                .when_some(t.handle.peer.get(), |el, ip| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(format!("选用地址  {ip}")),
+                    )
+                })
                 .child(
                     div()
                         .flex()

@@ -202,11 +202,12 @@ mod tests {
                 .unwrap()
                 .contains("fixture-secret")
         );
-        for field in 0..3 {
+        for field in 0..4 {
             let mut changed = p.clone();
             match field {
                 0 => changed.id = Uuid::new_v4(),
                 1 => changed.address = "pc:3390".into(),
+                2 => changed.address = "pc:3389, other:3389".into(),
                 _ => changed.username = "other".into(),
             }
             assert!(

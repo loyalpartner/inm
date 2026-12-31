@@ -30,7 +30,7 @@ impl Profile {
         name: &str,
         group: &str,
     ) -> Result<Self, String> {
-        let address = Target::parse(address, 3389)?.endpoint();
+        let address = Target::normalize(address, 3389)?;
         let username = username.trim();
         if username.is_empty()
             || username.split('\\').count() > 2

@@ -649,6 +649,7 @@ pub async fn start_console(
 
     Ok((
         ConsoleHandle {
+            peer: Default::default(),
             audio,
             input: input_tx,
             budget,

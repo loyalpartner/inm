@@ -24,6 +24,10 @@
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>查找同一局域网中主动分享配置的 inm 设备，并在双方确认后传输连接配置。</string>
+    <key>NSBonjourServices</key>
+    <array><string>_inm-sync._tcp</string></array>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>

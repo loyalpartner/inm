@@ -76,7 +76,7 @@ impl Workspace {
         let show_clear = self.nav.activity.has_history(self.nav.source);
         let top = match menu {
             SidebarMenu::Add => anchor + px(16.),
-            SidebarMenu::Settings => anchor - px(if show_clear { 154. } else { 122. }),
+            SidebarMenu::Settings => anchor - px(if show_clear { 186. } else { 154. }),
         }
         .clamp(px(4.), (height - px(155.)).max(px(4.)));
         let item = |id, title| {
@@ -124,6 +124,10 @@ impl Workspace {
                 .child(
                     item("manage-remotes", "管理 Incus 远端…")
                         .on_click(cx.listener(|s, _, w, cx| s.open_remotes(w, cx))),
+                )
+                .child(
+                    item("settings-lan", "局域网同步…")
+                        .on_click(cx.listener(|s, _, w, cx| s.open_lan(w, cx))),
                 )
                 .child(
                     item("settings-shortcuts", "快捷键…")

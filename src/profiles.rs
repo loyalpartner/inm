@@ -27,6 +27,65 @@ pub struct Target {
 }
 
 impl Target {
+    pub const LIMIT: usize = 8;
+
+    // Keep the original single-address string representation for existing
+    // files, identity checks, search and Keychain bindings.
+    pub fn list(text: &str, port: u16) -> Result<Vec<Self>, String> {
+        if text.len() > 4096 {
+            return Err("地址列表过长".into());
+        }
+        let mut targets = Vec::new();
+        for part in text.split([',', '，']) {
+            let target = Self::parse(part, port)?;
+            if !targets.contains(&target) {
+                if targets.len() == Self::LIMIT {
+                    return Err(format!("同一台电脑最多填写 {} 个地址", Self::LIMIT));
+                }
+                targets.push(target);
+            }
+        }
+        Ok(targets)
+    }
+
+    pub fn normalize(text: &str, port: u16) -> Result<String, String> {
+        Ok(Self::list(text, port)?
+            .iter()
+            .map(Self::endpoint)
+            .collect::<Vec<_>>()
+            .join(", "))
+    }
+
+    /// Only the winner receives a protocol handshake. Dropping the remaining
+    /// futures cancels their sockets, including when the owning tab closes.
+    pub async fn dial(targets: Vec<Self>) -> std::io::Result<(Self, tokio::net::TcpStream)> {
+        use futures::{StreamExt, stream::FuturesUnordered};
+        use std::{io::Error, time::Duration};
+        let count = targets.len();
+        let mut attempts = targets
+            .into_iter()
+            .map(|target| async move {
+                let socket =
+                    tokio::net::TcpStream::connect((target.host.as_str(), target.port)).await?;
+                Ok::<_, Error>((target, socket))
+            })
+            .collect::<FuturesUnordered<_>>();
+        let race = async {
+            while let Some(result) = attempts.next().await {
+                if result.is_ok() || count == 1 {
+                    return result;
+                }
+            }
+            Err(Error::other(format!("全部 {count} 个地址均无法连接")))
+        };
+        if count == 1 {
+            return race.await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), race)
+            .await
+            .map_err(|_| Error::other(format!("尝试 {count} 个地址均未能在 5 秒内连接")))?
+    }
+
     pub fn parse(address: &str, default_port: u16) -> Result<Self, String> {
         if address.chars().any(char::is_control) || address.contains('%') {
             return Err("地址不能包含控制字符或区域标识".into());
@@ -199,16 +258,69 @@ pub fn update<P: SavedProfile>(
         items.push(profile)
     }
     items.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-    let file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(&file, &items).map_err(|e| e.to_string())?;
-    file.as_file().sync_all().map_err(|e| e.to_string())?;
-    file.persist(path).map_err(|e| e.error.to_string())?;
+    stage(dir, &items)?
+        .persist(path)
+        .map_err(|e| e.error.to_string())?;
     Ok(items)
+}
+
+pub(crate) fn stage(dir: &Path, items: &impl Serialize) -> Result<tempfile::NamedTempFile, String> {
+    let file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(&file, items).map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiple_addresses_preserve_ports_order_and_single_address_identity() {
+        assert_eq!(
+            Target::normalize(" OFFICE, [::1]:3390，office:3389, 192.0.2.7", 3389).unwrap(),
+            "office:3389, [::1]:3390, 192.0.2.7:3389"
+        );
+        assert_eq!(Target::normalize("DESK", 5900).unwrap(), "desk:5900");
+        for bad in [
+            "a,",
+            ",b",
+            "a,,b",
+            "a,b:0",
+            "a,b,c,d,e,f,g,h,i",
+            "x,https://y",
+        ] {
+            assert!(Target::normalize(bad, 5900).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_winning_socket_is_kept_and_errors_are_bounded() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+        let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!(
+            "{}, {}",
+            down.local_addr().unwrap(),
+            up.local_addr().unwrap()
+        );
+        drop(down);
+        let targets = Target::list(&address, 5900).unwrap();
+        let (selected, socket) = Target::dial(targets.clone()).await.unwrap();
+        assert_eq!(selected, targets[1]);
+        let (mut other, addr) = up.accept().await.unwrap();
+        assert_eq!(socket.local_addr().unwrap(), addr);
+        drop(socket);
+        assert_eq!(other.read(&mut [0u8; 1]).await.unwrap(), 0);
+        drop(up);
+        assert!(
+            Target::dial(targets)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("2 个地址")
+        );
+    }
+
     #[test]
     fn profile_lock_excludes_writers_and_releases_even_with_a_duplicate_handle() {
         let dir = tempfile::tempdir().unwrap();

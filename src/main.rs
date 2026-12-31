@@ -6,6 +6,7 @@ mod incus;
 mod incus_remote;
 mod input_source;
 mod inventory;
+mod lan;
 mod navigation;
 mod profiles;
 mod provider;
@@ -280,6 +281,7 @@ enum Overlay {
         target: Resource,
         at: gpui::Point<gpui::Pixels>,
     },
+    Lan(Box<ui::LanPanel>),
     Tools(Box<ui::Tools>),
     Fullscreen(ui::FullscreenMenu),
     Remotes(Box<ui::RemoteManager>),
@@ -807,6 +809,7 @@ impl Workspace {
                 true
             }
             Overlay::Tools(_)
+            | Overlay::Lan(_)
             | Overlay::Direct(_)
             | Overlay::Remotes(_)
             | Overlay::Details { .. }
@@ -1935,6 +1938,7 @@ impl Render for Workspace {
             .children(self.render_remotes(cx))
             .children(self.render_direct(cx))
             .children(self.render_tools(cx))
+            .children(self.render_lan(cx))
             .children(self.render_sidebar_menu(window, cx))
     }
 }

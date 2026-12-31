@@ -38,6 +38,26 @@ async fn peer(
     (socket, handle, frames)
 }
 
+#[tokio::test]
+async fn multiple_addresses_reuse_the_winning_socket_for_rfb() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!(
+        "{},{}",
+        down.local_addr().unwrap(),
+        listener.local_addr().unwrap()
+    );
+    drop(down);
+    let (handle, _frames) = connect(address, Zeroizing::new(String::new()));
+    let (mut socket, _) = timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    socket.write_all(b"RFB 003.008\n").await.unwrap();
+    assert_eq!(read::<12>(&mut socket).await, *b"RFB 003.008\n");
+    handle.stop();
+}
+
 async fn init(s: &mut TcpStream) {
     assert_eq!(read::<1>(s).await, [1]);
     s.write_all(&[0, 2, 0, 1]).await.unwrap();

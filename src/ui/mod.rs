@@ -6,6 +6,8 @@ mod console;
 mod direct;
 mod fullscreen;
 mod input;
+mod lan;
+pub(crate) use lan::LanPanel;
 mod monitors;
 mod overlays;
 mod rdp;
